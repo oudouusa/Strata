@@ -31,6 +31,7 @@
 #include "strata/core/dflash2.hpp"
 #include "strata/core/layer.hpp"
 #include "strata/core/conversation_cache.hpp"
+#include "strata/core/conversation_snapshot.hpp"   // (local) ConversationStateSizes (loop.inc loop_extend_session)
 #include "strata/core/session.hpp"
 #include "strata/kernels/ngram.hpp"
 #include "strata/kernels/rope.hpp"
@@ -419,7 +420,8 @@ private:
     bool nb_ = false;
     // ---- the looped recurrent core (loop.inc, --loop-adapter)
     struct LoopA;
-    LoopA* lp_ = nullptr;
+    LoopA* lp_ = nullptr;   // the looped core in use (null: the stock window; (local) loop_passes=1 for a request nulls it)
+    LoopA* lp_own_ = nullptr;   // (local) the loaded adapter, kept while a request runs the stock pass
     int pass_ = 0;          // the core pass of the layer being encoded (0: the stock pass)
     bool r_live_ = false;   // R_ already holds the last sublayer's write: the next read applies nothing
     std::vector<int>* cut_l_ = nullptr;             // encoding: the physical layer of each streaming cut
@@ -433,15 +435,23 @@ private:
     bool loop_has(int l, int t) const;
     void loop_flags(const int32_t* tokens, int Tn, int64_t pos0);   // the dual-coda file: the rows' after-</think> flags
     void loop_lora(std::vector<mtl::Dispatch>& ds, int l, int t, const mtl::Buffer& x, uint32_t xs, const mtl::Buffer& y,
-                   size_t y_off, uint32_t ys, int ntok);
+                   size_t y_off, uint32_t ys, int ntok, bool half_x = false);
     void loop_materialize(std::vector<mtl::Dispatch>& ds, int l, int ntok);
     void loop_copy(std::vector<mtl::Dispatch>& ds, const mtl::Buffer& src, const mtl::Buffer& dst, int ntok);
     void loop_gnorm(std::vector<mtl::Dispatch>& ds, const mtl::Buffer& x, size_t w_off, const mtl::Buffer& out, bool rms, int ntok);
-    void loop_entry(std::vector<mtl::Dispatch>& ds, int p, int ntok);
-    void loop_mixer(std::vector<mtl::Dispatch>& ds, int p, int step, int ntok);
+    void loop_entry(std::vector<mtl::Dispatch>& ds, int p, int ntok, const mtl::Buffer& R);
+    void loop_mixer(std::vector<mtl::Dispatch>& ds, int p, int step, int ntok, const mtl::Buffer& R);
     void loop_layers(std::vector<mtl::Dispatch>& ds, int Tn, int64_t pos0);
+    void loop_pc_alloc(size_t rows, const std::function<mtl::Buffer(size_t)>& alloc);   // (local) the prompt chain's loop scratch
+    void loop_pc_swap();
+    void loop_extend_session(const strata::core::ModelGeometry& g, strata::core::SessionState& ss);   // (local) parking
 public:
     bool looped() const { return lp_ != nullptr; }
+    bool loop_loaded() const { return lp_own_ != nullptr; }          // (local) an adapter is loaded (on or off for this request)
+    bool loop_set_active(bool on);                                   // (local) loop_passes: T (on) or 1 (the stock pass)
+    int loop_passes_loaded() const;                                  // (local) the loaded T (0: none)
+    void loop_extra_layers(int64_t& gdn, int64_t& qsa) const;        // (local) the session's extra rows / states (parking)
+    bool loop_chain_ok() const;                                      // (local) the prompt chain runs the looped core
 private:
     // ---- DFlash2 (dflash2.inc)
     struct Df2;
@@ -1064,6 +1074,7 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
         dead_.push_back(SV(deadBig_, DEAD_B, st_dead_));
         pooled_.push_back(SV(pooledBig_, 4 * (size_t) MB * G_ID, st_pooled_));
     }
+    loop_extend_session(g, ss);   // (local) the extra passes' states in the session: parking carries them
     bind_session(ss);
     // ---- the HC read in Q8_0 (the owner's default on Metal, as STRATA_HC_Q8 on gfx12): the BF16 down / up / inject
     // matrices quantized once at load (ggml's q8_0 rule, ref_quant), read by gr_down_q8 / gr_up_q8
@@ -2643,7 +2654,7 @@ static void bind_qsa(strata::core::QsaState& st, const mtl::Buffer& kq, const mt
 void Window::bind_session(strata::core::SessionState& ss) {
     if (!ss.qsa_states) return;
     const int64_t n = ss.qsa_alloc, o = ss.qsa_ord0;
-    if (n != (int64_t) (G_NL / G_QI) || o != 0) return;   // a carved session: not this window's whole model (the looped core's extra slots stay the window's own)
+    if ((n != (int64_t) (G_NL / G_QI) && n != (int64_t) (G_NL / G_QI) + loop_extra_qsa()) || o != 0) return;   // ((local) or the session extended by loop_extend_session)   // a carved session: not this window's whole model (the looped core's extra slots stay the window's own)
     for (int64_t j = 0; j < n; ++j)
         bind_qsa(ss.qsa_states[(size_t) (o + j)], kq_[(size_t) j], vq_[(size_t) j], ksc_[(size_t) j], vsc_[(size_t) j],
                  &pooled_[(size_t) j], &tail_[(size_t) j], &dead_[(size_t) j], max_cells_);
@@ -3998,6 +4009,14 @@ bool window_run(void* w, int T, const int32_t* tokens, int64_t pos0, bool head, 
     if (!win->run(T, tokens, pos0, head || logpos, out, err)) return false;
     return !head || win->sample_rows(T, out, err);   // a sampled / penalised / biased request: the head rows' tokens by the sampler chain (nothing to do for greedy)
 }
+// (local, 12/05) the looped adapter for generate.cpp: per-request loop_passes and the session's extra rows (#7941)
+bool window_loop_loaded() { return g_the_window != nullptr && g_the_window->loop_loaded(); }
+bool window_loop_set(bool on) { return g_the_window != nullptr && g_the_window->loop_set_active(on); }
+int window_loop_passes() { return g_the_window != nullptr ? g_the_window->loop_passes_loaded() : 0; }
+void window_extra_layers(int64_t& gdn, int64_t& qsa) {   // (conversation_state.cpp: the looped adapter's extra passes)
+    gdn = qsa = 0;
+    if (g_the_window != nullptr) g_the_window->loop_extra_layers(gdn, qsa);
+}
 void window_reset(const strata::core::SessionState* ss) {
     if (g_the_window == nullptr || !g_the_window->ready()) return;
     g_the_window->activate(g_the_window->set_of(ss));
@@ -4087,9 +4106,9 @@ bool prompt_run_rows(const int64_t* tokens, int64_t n, int64_t pos0,
                      const std::function<bool(const float*, int64_t, int64_t, std::string&)>& on_chunk, std::string& err) {
     if (g_window == nullptr) { err = "metal prompt: the decode window is not up yet"; return false; }
     static const bool windows_env = std::getenv("STRATA_METAL_PROMPT") && std::string(std::getenv("STRATA_METAL_PROMPT")) == "window";
-    // shortcut: a looped core (--loop-adapter) reads its prompt in decode windows (MAXT rows each, slower); the prompt
-    // chain and the prompt GEMMs have no extra passes yet - port prompt_chain.inc when long prompts matter
-    const bool windows = windows_env || g_window->looped();
+    // a looped core (--loop-adapter) reads its prompt in the prompt chain ((local) prompt_chain.inc runs the extra passes);
+    // the prompt GEMMs (streaming) have none: decode windows there, and with STRATA_LOOP_PROMPT=window
+    const bool windows = windows_env || (g_window->looped() && (g_window->streaming() || !g_window->loop_chain_ok()));
     static const int64_t min_rows = std::getenv("STRATA_METAL_PROMPT_MIN") ? std::atoll(std::getenv("STRATA_METAL_PROMPT_MIN")) : 32;
     if (!windows && !g_window->streaming() && n >= min_rows) return g_window->prompt(tokens, n, pos0, on_chunk, err);
     if (!windows && g_window->streaming()) {
@@ -4134,8 +4153,8 @@ bool mtp_draft(int T, const int32_t* tokens, int64_t p, int a, int max_steps, in
     return ok;
 }
 
+#include "loop.inc"            // ((local) before prompt_chain.inc: the chain runs the looped core and reads LoopA)
 #include "prompt_chain.inc"
-#include "loop.inc"
 #include "dflash2.inc"
 
 }  // namespace strata::metal_engine

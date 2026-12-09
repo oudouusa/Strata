@@ -360,6 +360,26 @@ from serve import ready as ready_file  # noqa: E402
 from serve import owner_guard  # noqa: E402
 from serve import launch_identity  # noqa: E402
 from serve import logit_bias as bias_api  # noqa: E402
+
+
+_DEFAULT_BIAS = []
+
+
+def default_logit_bias():
+    """12/04 (local): the standing logit_bias from STRATA_DEFAULT_LOGIT_BIAS (a JSON object of token id -> bias), read once."""
+    if not _DEFAULT_BIAS:
+        path = os.environ.get("STRATA_DEFAULT_LOGIT_BIAS", "").strip()
+        bias = None
+        if path:
+            with open(os.path.expanduser(path), encoding="utf-8") as f:
+                bias = json.load(f)
+            if not isinstance(bias, dict) or not bias:
+                raise ValueError("STRATA_DEFAULT_LOGIT_BIAS: expected a non-empty JSON object")
+            bias_api.normalize(bias)
+            print(f"strata serve: default logit_bias: {len(bias)} tokens from {path} (a request's own logit_bias replaces it; {{}} turns it off)",
+                  file=sys.stderr, flush=True)
+        _DEFAULT_BIAS.append(bias)
+    return _DEFAULT_BIAS[0]
 from serve import lifeline  # noqa: E402
 from serve.structured import StructuredOutputError, prepare_format, validated_json, extract_json  # noqa: E402
 from serve import responses as responses_api  # noqa: E402
@@ -5623,6 +5643,12 @@ class Service:
         """The request with the shared thinking level and max tokens filled in where it has none of its own."""
         s = self.shared
         effort = self.effort_default()
+        bias = default_logit_bias()
+        if bias is not None and "logit_bias" not in req:
+            # 12/04 (local): STRATA_DEFAULT_LOGIT_BIAS=<JSON> fills in a standing bias for requests that send none
+            # ("logit_bias": {} opts out).  The same object every time, so serve/logit_bias.py normalizes it once.
+            req = dict(req)
+            req["logit_bias"] = bias
         if not s and not effort:
             return req
         req = dict(req)

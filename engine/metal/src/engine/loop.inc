@@ -84,6 +84,11 @@ struct Window::LoopA {
     std::vector<Mix> mix;                  // per core step
     // scratch: the anchor (core input on pass 0), m_prev (core output of the last pass), the entry's normed rows
     mtl::Buffer anchor, mprev, ns, na, rms, tmp;
+    // (local) the prompt chain's scratch, chunk rows instead of MAXT (loop_pc_alloc), swapped in for a chunk (loop_pc_swap)
+    mtl::Buffer c_anchor, c_mprev, c_ns, c_na, c_rms, c_tmp;
+    size_t c_rows = 0;
+    std::vector<int32_t> bpos;             // (local) the session's extra QSA states' idx_block_pos (loop_extend_session)
+    bool sess_ext = false;                 // (local) the session carries the extra passes' states (parking on)
     const Lora* find(int pass, int l, int t) const {
         auto it = lora.find(key(pass, l, t));
         return it == lora.end() ? nullptr : &it->second;
@@ -328,7 +333,7 @@ bool Window::loop_open(std::string& err) {
     std::fprintf(stderr, "strata metal: loop adapter %s: T=%d core=[%d,%d) coda=%d hooks=%d entry rank %d mixer rank %d (%.1f MB)\n",
                  g_loop_path.c_str(), L.T, L.core_start, L.core_end, L.coda, L.hooks, L.entry_rank, L.mixer_rank,
                  (double) blob.size() * 4 / 1e6);
-    lp_ = lp.release();
+    lp_ = lp_own_ = lp.release();
     return true;
 }
 
@@ -365,13 +370,13 @@ std::vector<std::pair<int, int>> Window::gdn_slots() const {
 
 // y[t] += B_eff (A x[t]) for the (pass_, l, target) LoRA, when there is one.  x / y: FP32 rows (x_stride, y_stride floats).
 void Window::loop_lora(std::vector<mtl::Dispatch>& ds, int l, int t, const mtl::Buffer& x, uint32_t xs, const mtl::Buffer& y,
-                       size_t y_off, uint32_t ys, int ntok) {
+                       size_t y_off, uint32_t ys, int ntok, bool half_x) {
     if (!lp_) return;
     const LoopA::Lora* q = lp_->find(pass_, l, t);
     if (!q) return;
     struct { uint32_t in_dim, out_dim, rank, x_stride, y_stride; } a{q->in, q->out, q->rank, xs, ys};
     mtl::Dispatch d1, d2;
-    d1.p = P(lp_->lib, "loop_lora_a", {}, "loop_lora_a");
+    d1.p = half_x ? P(lp_->lib, "loop_lora_a_h", {}, "loop_lora_a_h") : P(lp_->lib, "loop_lora_a", {}, "loop_lora_a");   // (local) half_x: fp16 rows (the prompt chain)
     d1.args = {mtl::Arg::B(x), mtl::Arg::B(lp_->W, q->a), mtl::Arg::B(lp_->tmp), mtl::Arg::V(a)};
     d1.grid[0] = q->rank; d1.grid[1] = (uint32_t) ntok; d1.tg[0] = 256;
     nb_ = false;   // after the projection that wrote y (and whatever wrote x)
@@ -434,10 +439,10 @@ void Window::loop_gnorm(std::vector<mtl::Dispatch>& ds, const mtl::Buffer& x, si
     push(ds, d);
 }
 // R_ = WorkspaceEntry(anchor, m_prev) for extra pass p (1..T-1)
-void Window::loop_entry(std::vector<mtl::Dispatch>& ds, int p, int ntok) {
+void Window::loop_entry(std::vector<mtl::Dispatch>& ds, int p, int ntok, const mtl::Buffer& R) {   // (local) R: the window's R_ or the chain's rows
     LoopA& L = *lp_;
     if (L.dual) {   // every extra pass restarts from the core's input state (the trainer's R_entries[12])
-        loop_copy(ds, L.anchor, R_, ntok);
+        loop_copy(ds, L.anchor, R, ntok);
         return;
     }
     struct { uint32_t n_embd, hc, hc_dim, rank; float eps; } a{N, HC, (uint32_t) (HC * N), (uint32_t) L.entry_rank, eps_};
@@ -452,12 +457,12 @@ void Window::loop_entry(std::vector<mtl::Dispatch>& ds, int p, int ntok) {
     push(ds, d1);
     d2.p = P(L.lib, "loop_ws_comb", {}, "loop_ws_comb");
     d2.args = {mtl::Arg::B(L.anchor), mtl::Arg::B(L.ns), mtl::Arg::B(L.rms), mtl::Arg::B(L.tmp), mtl::Arg::B(L.W, L.we_b),
-               mtl::Arg::B(L.W, L.we_gs[(size_t) p - 1]), mtl::Arg::B(L.W, L.we_gm[(size_t) p - 1]), mtl::Arg::B(R_), mtl::Arg::V(a)};
+               mtl::Arg::B(L.W, L.we_gs[(size_t) p - 1]), mtl::Arg::B(L.W, L.we_gm[(size_t) p - 1]), mtl::Arg::B(R), mtl::Arg::V(a)};
     d2.grid[0] = (uint32_t) (HC * N + 255) / 256; d2.grid[1] = (uint32_t) ntok; d2.tg[0] = 256;
     push(ds, d2);
 }
 // R_ = CrossPassMixer_step(R_, m_prev) for extra pass p
-void Window::loop_mixer(std::vector<mtl::Dispatch>& ds, int p, int step, int ntok) {
+void Window::loop_mixer(std::vector<mtl::Dispatch>& ds, int p, int step, int ntok, const mtl::Buffer& R) {
     LoopA& L = *lp_;
     const LoopA::Mix& m = L.mix[(size_t) step];
     struct { uint32_t n_embd, hc, hc_dim, rank; float eps; } a{N, HC, (uint32_t) (HC * N), (uint32_t) L.mixer_rank, eps_};
@@ -466,7 +471,7 @@ void Window::loop_mixer(std::vector<mtl::Dispatch>& ds, int p, int step, int nto
         nb_ = false;
         mtl::Dispatch n1;
         n1.p = P(L.lib, "loop_dual_norm", {}, "loop_dual_norm");
-        n1.args = {mtl::Arg::B(R_), mtl::Arg::B(L.mprev), mtl::Arg::B(L.W, m.norm), mtl::Arg::B(L.ns), mtl::Arg::V(da)};
+        n1.args = {mtl::Arg::B(R), mtl::Arg::B(L.mprev), mtl::Arg::B(L.W, m.norm), mtl::Arg::B(L.ns), mtl::Arg::V(da)};
         n1.grid[0] = 1; n1.grid[1] = (uint32_t) ntok; n1.tg[0] = 256;
         push(ds, n1);
         mtl::Dispatch d1, ds1, d2;
@@ -481,8 +486,8 @@ void Window::loop_mixer(std::vector<mtl::Dispatch>& ds, int p, int step, int nto
         ds1.grid[0] = (nsil + 255) / 256; ds1.tg[0] = 256;
         push(ds, ds1);
         d2.p = P(L.lib, "loop_mix_comb", {}, "loop_mix_comb");
-        d2.args = {mtl::Arg::B(R_), mtl::Arg::B(L.tmp), mtl::Arg::B(L.W, m.b), mtl::Arg::B(L.W, m.g[(size_t) p - 1]),
-                   mtl::Arg::B(L.W, m.dk[(size_t) p - 1]), mtl::Arg::B(R_), mtl::Arg::V(a)};
+        d2.args = {mtl::Arg::B(R), mtl::Arg::B(L.tmp), mtl::Arg::B(L.W, m.b), mtl::Arg::B(L.W, m.g[(size_t) p - 1]),
+                   mtl::Arg::B(L.W, m.dk[(size_t) p - 1]), mtl::Arg::B(R), mtl::Arg::V(a)};
         d2.grid[0] = (uint32_t) (HC * N + 255) / 256; d2.grid[1] = (uint32_t) ntok; d2.tg[0] = 256;
         push(ds, d2);
         return;
@@ -496,8 +501,8 @@ void Window::loop_mixer(std::vector<mtl::Dispatch>& ds, int p, int step, int nto
     d1.grid[0] = (uint32_t) L.mixer_rank; d1.grid[1] = (uint32_t) ntok; d1.tg[0] = 256;
     push(ds, d1);
     d2.p = P(L.lib, "loop_mix_comb", {}, "loop_mix_comb");
-    d2.args = {mtl::Arg::B(R_), mtl::Arg::B(L.tmp), mtl::Arg::B(L.W, m.b), mtl::Arg::B(L.W, m.g[(size_t) p - 1]),
-               mtl::Arg::B(L.W, m.dk[(size_t) p - 1]), mtl::Arg::B(R_), mtl::Arg::V(a)};
+    d2.args = {mtl::Arg::B(R), mtl::Arg::B(L.tmp), mtl::Arg::B(L.W, m.b), mtl::Arg::B(L.W, m.g[(size_t) p - 1]),
+               mtl::Arg::B(L.W, m.dk[(size_t) p - 1]), mtl::Arg::B(R), mtl::Arg::V(a)};
     d2.grid[0] = (uint32_t) (HC * N + 255) / 256; d2.grid[1] = (uint32_t) ntok; d2.tg[0] = 256;
     push(ds, d2);
 }
@@ -519,8 +524,8 @@ void Window::loop_layers(std::vector<mtl::Dispatch>& ds, int Tn, int64_t pos0) {
         loop_copy(ds, R_, L.mprev, Tn);
         pass_ = p;
         for (int l = L.core_start; l < L.core_end; ++l) {
-            if (l == L.core_start) loop_entry(ds, p, Tn);
-            loop_mixer(ds, p, l - L.core_start, Tn);
+            if (l == L.core_start) loop_entry(ds, p, Tn, R_);
+            loop_mixer(ds, p, l - L.core_start, Tn, R_);
             r_live_ = true;   // R_ is whole (the mixer wrote it): the layer's first read applies nothing
             layer(ds, l, Tn, pos0);
             loop_materialize(ds, l, Tn);
@@ -530,3 +535,91 @@ void Window::loop_layers(std::vector<mtl::Dispatch>& ds, int Tn, int64_t pos0) {
     for (int l = L.core_end; l < G_NL; ++l) layer(ds, l, Tn, pos0);
 }
 
+
+// ---- (local, 12/05) the three parts the CUDA path has and #7776 lists as limits on Metal (issue #7941): per-request
+// loop_passes (a), the looped core in the prompt chain (b) and parking with the extra passes' states (c)
+
+// (a) loop_passes=1 for a request: the window runs the stock single pass (lp_ null: every loop_* above is the stock path,
+// the folds take the stock slots only); T again: the loaded adapter.  The pending fold runs first in the mode its window ran.
+bool Window::loop_set_active(bool on) {
+    if (!lp_own_) return false;
+    if ((lp_ != nullptr) != on) {
+        if (pend_fold_ > 0) {
+            std::vector<mtl::Dispatch> ds;
+            nb_ = false;
+            fold(ds, pend_fold_, 1 - hp_);
+            cx_->run_graph(ds);
+            pend_fold_ = 0;
+        }
+        lp_ = on ? lp_own_ : nullptr;
+        pass_ = 0;
+        r_live_ = false;
+        wcache_.clear();   // the cached window graphs were encoded in the other mode
+        static const bool say = std::getenv("STRATA_LOOP_SAY") != nullptr;
+        if (say) std::fprintf(stderr, "strata loop: %s\n", on ? "the looped core (T passes)" : "one pass (stock)");
+    }
+    return true;
+}
+int Window::loop_passes_loaded() const { return lp_own_ ? lp_own_->T : 0; }
+
+// (c) the extra passes' QSA states and GDN rows appended to the session (after the stock ones, the window's slot order),
+// so conversation_session_sizes, the checkpoints, parking and their checks count them (bind_session binds them)
+void Window::loop_extend_session(const strata::core::ModelGeometry& g, strata::core::SessionState& ss) {
+    if (!lp_own_) return;
+    LoopA& L = *lp_own_;
+    const int64_t nq = G_NL / G_QI, ng = G_NGDN, xq = (int64_t) (L.T - 1) * L.nqc, xg = (int64_t) (L.T - 1) * L.ngc;
+    if (std::getenv("STRATA_LOOP_NOPARK") && std::string(std::getenv("STRATA_LOOP_NOPARK")) == "1") return;
+    if (!ss.qsa_states || ss.qsa_ord0 != 0 || ss.qsa_alloc != nq || ss.gdn_alloc != ng) {
+        std::fprintf(stderr, "strata loop: the session is carved (qsa %lld+%lld, gdn %lld): its images do not carry the extra passes\n",
+                     (long long) ss.qsa_ord0, (long long) ss.qsa_alloc, (long long) ss.gdn_alloc);
+        return;
+    }
+    strata::core::ConversationStateSizes z;
+    std::string e;
+    if (!strata::core::conversation_state_sizes(g, z, e) || g.n_gdn_layers() <= 0) {
+        std::fprintf(stderr, "strata loop: conversation sizes: %s\n", e.c_str());
+        return;
+    }
+    const size_t row = z.gdn / (size_t) g.n_gdn_layers();
+    auto* arr = new strata::core::QsaState[(size_t) (nq + xq)]();
+    for (int64_t j = 0; j < nq; ++j) arr[j] = ss.qsa_states[j];
+    L.bpos.assign((size_t) xq, 0);
+    for (int64_t k = 0; k < xq; ++k) arr[nq + k].idx_block_pos = &L.bpos[(size_t) k];
+    float* gs = (float*) std::calloc((size_t) (ng + xg) * row, 1);
+    if (!gs) { delete[] arr; std::fprintf(stderr, "strata loop: no memory for the session's extra rows\n"); return; }
+    // (not copied from the session's rows: on Metal the running state is the window's; only their size and presence are checked)
+    ss.qsa_states = arr;   // (the session's own array and rows stay allocated: the arena owns them)
+    ss.qsa_alloc = nq + xq;
+    ss.gdn_state = gs;
+    ss.gdn_alloc = ng + xg;
+    L.sess_ext = true;
+    std::fprintf(stderr, "strata loop: the session carries the extra passes: %lld QSA states, %lld GDN rows (parking on)\n",
+                 (long long) ss.qsa_alloc, (long long) ss.gdn_alloc);
+}
+void Window::loop_extra_layers(int64_t& gdn, int64_t& qsa) const {
+    gdn = qsa = 0;
+    if (!lp_own_ || !lp_own_->sess_ext) return;
+    gdn = (int64_t) (lp_own_->T - 1) * lp_own_->ngc;
+    qsa = (int64_t) (lp_own_->T - 1) * lp_own_->nqc;
+}
+
+// (b) the prompt chain: the looped core over a chunk's rows (pc_chunk), its scratch for `rows` rows (pc_setup) swapped in
+// around a chunk.  STRATA_LOOP_PROMPT=window keeps the decode-window path (the comparison).
+bool Window::loop_chain_ok() const {
+    static const bool win = std::getenv("STRATA_LOOP_PROMPT") && std::string(std::getenv("STRATA_LOOP_PROMPT")) == "window";
+    return lp_ && !lp_->dual && !win;   // (the dual-coda file's after-</think> flags are per window row: windows)
+}
+void Window::loop_pc_alloc(size_t rows, const std::function<mtl::Buffer(size_t)>& alloc) {
+    if (!lp_own_) return;
+    LoopA& L = *lp_own_;
+    if (L.c_rows >= rows) return;
+    const size_t HD = (size_t) HC * N;
+    L.c_anchor = alloc(4 * rows * HD); L.c_mprev = alloc(4 * rows * HD); L.c_ns = alloc(4 * rows * HD); L.c_na = alloc(4 * rows * HD);
+    L.c_rms = alloc(4 * rows * HC); L.c_tmp = alloc(4 * rows * kLoopMaxRank);
+    L.c_rows = rows;
+}
+void Window::loop_pc_swap() {
+    LoopA& L = *lp_own_;
+    std::swap(L.anchor, L.c_anchor); std::swap(L.mprev, L.c_mprev); std::swap(L.ns, L.c_ns); std::swap(L.na, L.c_na);
+    std::swap(L.rms, L.c_rms); std::swap(L.tmp, L.c_tmp);
+}

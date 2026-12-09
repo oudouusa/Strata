@@ -213,6 +213,10 @@ void set_batch_slots(int n);   // metal/src/engine/window.cpp: how many --batch 
 #if defined(STRATA_GPU_METAL)  // loop-metal
 void loop_adapter_set(const char* path, int passes);   // metal/src/engine/loop.inc: --loop-adapter
 void loop_coda_set(const char* sel);                  // metal/src/engine/loop.inc: --loop-coda universal|compact
+// (local, 12/05) per-request loop_passes on Metal (window.cpp / loop.inc, #7941): T (the looped core) or 1 (the stock pass)
+bool window_loop_loaded();
+bool window_loop_set(bool on);
+int window_loop_passes();
 #endif
 // batch slot b <-> the main sequence: the running state (unless kv_only) and the first `upto` cells of K/V
 bool window_slot_copy_main(bool into_slot, int slot, int64_t upto, bool kv_only, std::string& err);
@@ -5575,9 +5579,12 @@ int main(int argc, char** argv) {
 #if defined(STRATA_GPU_METAL)  // loop-metal
     if (!o.loop_adapter.empty()) {
         if (o.batch > 0) { std::fprintf(stderr, "strata generate: --loop-adapter does not run --batch slots yet\n"); return 2; }
-        // the looped core's extra K/V and GDN slots live only in the window: a parked conversation would come back without them
-        if (o.conversation_cache_mib != 0) std::fprintf(stderr, "strata generate: --loop-adapter: conversation cache off\n");
-        o.conversation_cache_mib = 0;
+        // (local, 12/05) the looped core's extra K/V and GDN slots join the session (loop.inc loop_extend_session), so parked
+        // conversations carry them; STRATA_LOOP_NOPARK=1 turns the conversation cache off as before
+        if (std::getenv("STRATA_LOOP_NOPARK") && std::string(std::getenv("STRATA_LOOP_NOPARK")) == "1") {
+            if (o.conversation_cache_mib != 0) std::fprintf(stderr, "strata generate: --loop-adapter: conversation cache off (STRATA_LOOP_NOPARK=1)\n");
+            o.conversation_cache_mib = 0;
+        }
         strata::metal_engine::loop_coda_set(o.loop_coda.c_str());
         strata::metal_engine::loop_adapter_set(o.loop_adapter.c_str(), o.loop_passes);
     }
@@ -16744,6 +16751,10 @@ int main(int argc, char** argv) {
                 loop_info_s = lbuf;
             }
 #endif
+            std::string mloop_info;   // (local) the Metal looped core's T for the server (--loop-direct-t1, validate_loop_request)
+#if defined(STRATA_GPU_METAL) && !defined(STRATA_WITH_LOOP)
+            if (strata::metal_engine::window_loop_loaded()) mloop_info = " loop_passes=" + std::to_string(strata::metal_engine::window_loop_passes());
+#endif
             // (#5012: experts = every routed (layer, expert) pair, so the Monitor shows "slots / experts" as a share)
             std::printf("INFO logit_bias=1 context=%lld kv=%s kv_resident=%lld expert_slots=%lld experts=%lld expert_cache_mib=%lld "
                         "expert_slots_primary=%lld expert_cache_primary_mib=%lld spec=%d "
@@ -16780,7 +16791,7 @@ int main(int argc, char** argv) {
                                        " slot_read=" + std::to_string(slot_read_cap ? 1 : 0)).c_str() : "",
                         loop_info_s.c_str());
 #else
-                                       " slot_read=" + std::to_string(slot_read_cap ? 1 : 0)).c_str() : "");
+                                       " slot_read=" + std::to_string(slot_read_cap ? 1 : 0)).c_str() : mloop_info.c_str());   // ((local) --loop-adapter runs no batch slots)
 #endif
             if (strata::core::manifest::enabled()) {   // STRATA_MANIFEST: engine choice and budgets (a diagnostic; off by default)
                 auto& M = strata::core::manifest::instance();
@@ -19404,6 +19415,10 @@ int main(int argc, char** argv) {
             std::string req_bias_text;
             bool req_bias_present = false;
             int req_cvec = 1;   // cvec=0|1: a loaded control vector for this request (on when absent)
+#if defined(STRATA_GPU_METAL) && !defined(STRATA_WITH_LOOP)
+            int req_mloop = 0;          // (local) loop_passes=1|T on Metal: 1 = the stock single pass for this request
+            bool req_mloop_set = false;
+#endif
 #ifdef STRATA_WITH_LOOP
             // Looped adapter per-request overrides (absent = engine start-up defaults):
             //   loop_passes=N: 1 (stock 48-layer bypass) or the loaded --loop-passes N
@@ -19472,6 +19487,9 @@ int main(int argc, char** argv) {
                     else if (key == "loop_passes") { req_loop_passes = std::atoi(tok.c_str() + eq + 1); req_loop_passes_set = true; }
                     else if (key == "loop_cd_omega") req_loop_cd_omega = fv;
                     else if (key == "loop_cd_thinking") req_loop_cd_thinking = std::atoi(tok.c_str() + eq + 1) != 0;
+#endif
+#if defined(STRATA_GPU_METAL) && !defined(STRATA_WITH_LOOP)
+                    else if (key == "loop_passes") { req_mloop = std::atoi(tok.c_str() + eq + 1); req_mloop_set = true; }
 #endif
                     else if (key == "ckpt") req_ckpt = std::atoi(tok.c_str() + eq + 1) != 0;
                     else if (key == "prefill") req_prefill_only = std::atoi(tok.c_str() + eq + 1) != 0;
@@ -19548,6 +19566,19 @@ int main(int argc, char** argv) {
             }
             if (!req_la.loaded() || req_loop_passes <= 1) {
                 req_loop_cd_omega = 0.0f;
+            }
+#endif
+#if defined(STRATA_GPU_METAL) && !defined(STRATA_WITH_LOOP)
+            if (req_mloop_set) {   // (local) the same checks and words as the CUDA path's
+                const int lt = strata::metal_engine::window_loop_passes();
+                if (lt == 0 && req_mloop != 1) {
+                    std::printf("ERR loop_passes: engine was started without --loop-adapter (only 1 is valid, got %d)\n", req_mloop);
+                    continue;
+                }
+                if (lt > 0 && req_mloop != 1 && req_mloop != lt) {
+                    std::printf("ERR loop_passes: expected 1 (stock single-pass) or %d (loaded --loop-passes), got %d\n", lt, req_mloop);
+                    continue;
+                }
             }
 #endif
             bool req_df2 = use_df2;   // --draft auto: this request's drafter, decided once the prompt is parsed (below)
@@ -19755,7 +19786,13 @@ int main(int argc, char** argv) {
                     if ((int32_t) ids[(size_t) i] != pre[(size_t) i]) return false;
                 return imgs_below(req_imgs, L) == pre_imgs;
             };
-            const bool want_cvec = strata::kernels::cvec().loaded() ? req_cvec != 0 : true;
+            bool want_cvec = strata::kernels::cvec().loaded() ? req_cvec != 0 : true;
+#if defined(STRATA_GPU_METAL) && !defined(STRATA_WITH_LOOP)
+            // (local) with the Metal looped core (and no control vector) the key that keeps conversations read with and without
+            // the control vector apart keeps them apart by the passes instead: a loop_passes=1 request runs the stock forward,
+            // and its live session, checkpoints and parked images are never continued by a looped request, nor the reverse
+            if (!strata::kernels::cvec().loaded() && strata::metal_engine::window_loop_loaded()) want_cvec = !(req_mloop_set && req_mloop == 1);
+#endif
 #ifdef STRATA_WITH_LOOP
             const uint64_t want_loop_key =
                 strata::kernels::loop_cache_key(req_loop_passes, req_loop_cd_omega, req_loop_cd_thinking);
@@ -20731,6 +20768,9 @@ int main(int argc, char** argv) {
 #endif
             }
             if (strata::kernels::cvec().loaded()) strata::kernels::cvec_set_enabled(want_cvec);
+#if defined(STRATA_GPU_METAL) && !defined(STRATA_WITH_LOOP)
+            else if (strata::metal_engine::window_loop_loaded()) strata::metal_engine::window_loop_set(want_cvec);   // (local)
+#endif
             // this request rewrites every cell from `resume` on, so a checkpoint past it (or not on this prompt's
             // path) no longer has its cells; the ones kept are prefixes of both the old tokens and the new
             auto off_path = [&](const ConvCheckpoint& c) {

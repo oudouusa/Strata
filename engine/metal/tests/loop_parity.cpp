@@ -117,6 +117,22 @@ int main() {
         check(e < TOL, "loop_lora_a + loop_lora_b: rel err " + sci(e) + " (columns past out_dim untouched: " +
                            std::string(y.as<float>()[outd] == y0[outd] ? "yes" : "NO") + ")");
         failures += y.as<float>()[outd] != y0[outd];
+        // (local) loop_lora_a_h: the same rows as fp16 (the prompt chain's swiglu rows), against the half-rounded reference
+        std::vector<uint16_t> xh((size_t) NT * HD);
+        std::vector<float> xr((size_t) NT * HD);
+        for (size_t i = 0; i < xh.size(); ++i) { const __fp16 h = (__fp16) x[i]; std::memcpy(&xh[i], &h, 2); xr[i] = (float) h; }
+        std::vector<double> refh(y0.begin(), y0.end());
+        for (uint32_t t = 0; t < NT; ++t) {
+            double tr[LR];
+            for (uint32_t r = 0; r < LR; ++r) { tr[r] = 0; for (uint32_t k = 0; k < in; ++k) tr[r] += (double) xr[(size_t) t * HD + k] * A[(size_t) r * in + k]; }
+            for (uint32_t o = 0; o < outd; ++o) for (uint32_t r = 0; r < LR; ++r) refh[(size_t) t * ys + o] += tr[r] * B[(size_t) o * LR + r];
+        }
+        mtl::Buffer bxh = cx.alloc(xh.size() * 2), yh = up(y0);
+        std::memcpy(bxh.ptr, xh.data(), xh.size() * 2);
+        run("loop_lora_a_h", {mtl::Arg::B(bxh), mtl::Arg::B(bA), mtl::Arg::B(tmp), mtl::Arg::V(la)}, LR, NT);
+        run("loop_lora_b", {mtl::Arg::B(tmp), mtl::Arg::B(bB), mtl::Arg::B(yh), mtl::Arg::V(la)}, (outd + 255) / 256, NT);
+        const double eh = rel(yh.as<float>(), refh);
+        check(eh < TOL, "loop_lora_a_h (fp16 rows) + loop_lora_b: rel err " + sci(eh));
     }
     // ---- workspace entry: R = anchor + gs (ns * rms_a - anchor) + gm (B (A [ns, na]))
     {
