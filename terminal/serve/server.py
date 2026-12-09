@@ -1547,6 +1547,10 @@ class StrataEngine:
             if ids:
                 # only these ids are printed; the engine's comma-separated list, renormalised below
                 keys += " allowed=" + ",".join(str(i) for i in ids)
+        # 12/02 local: the looped adapter's passes for this request (an engine without the adapter skips the key)
+        lp = sampling.get("strata_loop")
+        if isinstance(lp, bool):
+            keys += f" loop={int(lp)}"
         return keys + StrataEngine.projection_key(sampling) + bias_api.engine_key(sampling.get("logit_bias"))
 
     @staticmethod
@@ -6026,7 +6030,10 @@ class Service:
             if isinstance(req, dict):
                 req["strata_effort"] = word      # (the default budget of this level: reasoning_budget)
             return ids, level > 0.0 and not force, max_new
-        return ids, thinking_enabled(kwargs), max_new
+        think = thinking_enabled(kwargs)
+        if isinstance(req, dict):
+            req["strata_loop"] = think   # 12/02 local: the looped adapter's extra pass only when thinking (engine key loop=0|1)
+        return ids, think, max_new
 
     PREFIX_END = "\u0001strata-prefix-end\u0001"          # marks where a message's shared part ends in the rendered prompt
 

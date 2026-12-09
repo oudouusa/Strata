@@ -291,3 +291,194 @@ template [[host_name("gr_downp_q8_8_8")]] kernel decltype(gr_down_f<8, 8, T_Q8_0
 template [[host_name("gr_downp_q8f_8_8")]] kernel decltype(gr_down_f<8, 8, T_Q8_0, T_F32, 1>) gr_down_f<8, 8, T_Q8_0, T_F32, 1>;
 template [[host_name("gr_downp_bf16f_8_8")]] kernel decltype(gr_down_f<8, 8, T_BF16, T_F32, 1>) gr_down_f<8, 8, T_BF16, T_F32, 1>;
 template [[host_name("gr_upp_q8")]] kernel decltype(gr_up_f<T_Q8_0, 1>) gr_up_f<T_Q8_0, 1>;
+
+// ---- 12/02 local (strata-loop24): the HC read in 3 dispatches without gr_norm (STRATA_METAL_GRX=1) ----
+// gr_norm2 ran on hc * n_tok threadgroups (4-32 of the GPU's) and gr_down's 324 threadgroups each read all of xn
+// (40 KB a token) for one weight row of 10 KB.  Here:
+//   grx_down  grid (row blocks, KS column chunks): each threadgroup stages its chunk of v = R + g * bo (the pending
+//             write, not stored) times w_norm, and forms the partial dots of RT rows over it, unnormalized
+//             (xn = v * w * rs_c is linear in v, and a chunk lies inside one stream c); row block 0 also writes the
+//             chunk's partial sum of v^2.  Partials: P[(k * NROWS + r) * 8 + t], S[k * 8 + t].
+//   grx_red   lo[r] = sum_c rs_c * sum_{k in c} P[k][r];  rs_c = rsqrt(sum_{k in c} S[k] / n + eps); silu / inject as
+//             gr_down; rs written for grx_up.
+//   grx_up    gr_up's GEMV; the epilogue applies the pending write to R (one thread an element) and forms xn there.
+// Q8_0 down and inject rows only (the engine's load-time copies).  Not bitwise gr_norm2 + gr_down (another order).
+struct GrxArgs {
+    uint n_embd, hc, hc_lr, n_tok, apply;
+    float eps;
+    uint ks, nrows;
+};
+
+template <int KS, int RPS>
+kernel void grx_down(device const uchar* w_down [[buffer(0)]], device const uchar* w_inject [[buffer(1)]],
+                     device const float* R [[buffer(2)]], device const float* bo [[buffer(3)]],
+                     device const float* inj [[buffer(4)]], device const float* w_norm [[buffer(5)]],
+                     device float* P [[buffer(6)]], device float* S [[buffer(7)]], constant GrxArgs& a [[buffer(8)]],
+                     uint3 tg [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]],
+                     ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
+    constexpr int SG = 8, RT = SG * RPS;
+    const int n = int(a.n_embd), hc = int(a.hc), nin = hc * n, C = nin / KS, NB = C / 32;
+    const int k = int(tg.y), j0 = k * C, c = j0 / n, d0 = j0 - c * n;
+    threadgroup float xs[8 * (10240 / KS)];
+    threadgroup float part[8][8];
+    float ss[8];
+    for (int t = 0; t < 8; ++t) ss[t] = 0.0f;
+    const bool sums = tg.x == 0;
+    for (int t = 0; t < GR_NTOK; ++t) {
+        const float g = a.apply ? 2.0f / (1.0f + exp(-inj[t * hc + c] / float(hc))) : 0.0f;
+        device const float* r = R + (t * hc + c) * n + d0;
+        device const float* b = bo + t * n + d0;
+        device const float* w = w_norm + c * n + d0;
+        for (int jj = tid; jj < C; jj += SG * 32) {
+            float v = r[jj];
+            if (a.apply) v = fma(b[jj], g, v);
+            ss[t] = fma(v, v, ss[t]);
+            xs[t * C + jj] = v * w[jj];
+        }
+    }
+    if (sums) {
+        for (int t = 0; t < GR_NTOK; ++t) {
+            const float v = simd_sum(ss[t]);
+            if (lane == 0) part[sg][t] = v;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sums && tid < uint(GR_NTOK)) {
+        float tot = 0.0f;
+        for (int i = 0; i < SG; ++i) tot += part[i][tid];
+        S[k * 8 + tid] = tot;
+    }
+    const int nrows = int(a.nrows);
+    const uint rb = uint(nin / 32 * 34);
+    const int kb0 = j0 / 32;
+    for (int i = 0; i < RPS; ++i) {
+        const int row = int(tg.x) * RT + sg * RPS + i;
+        if (row >= nrows) break;   // (uniform in the simdgroup)
+        device const uchar* rowp = row < int(a.hc_lr) ? w_down + ulong(row) * rb : w_inject + ulong(row - int(a.hc_lr)) * rb;
+        float acc[8];
+        for (int t = 0; t < 8; ++t) acc[t] = 0.0f;
+        for (int q = lane; q < NB * 8; q += 32) {
+            const int blk = q >> 3, qd = q & 7;
+            device const uchar* bp = rowp + ulong(kb0 + blk) * 34;
+            const float dsc = float(*(device const half*) bp);
+            device const ushort* qp = (device const ushort*) (bp + 2 + 4 * qd);
+            const ushort u0 = qp[0], u1 = qp[1];
+            const float q0 = float(char(u0 & 0xff)), q1 = float(char(u0 >> 8)), q2 = float(char(u1 & 0xff)), q3 = float(char(u1 >> 8));
+            const int e = blk * 32 + qd * 4;
+            for (int t = 0; t < GR_NTOK; ++t) {
+                threadgroup const float* x = xs + t * C + e;
+                acc[t] = fma(dsc, q0 * x[0] + q1 * x[1] + q2 * x[2] + q3 * x[3], acc[t]);
+            }
+        }
+        for (int t = 0; t < GR_NTOK; ++t) {
+            const float v = simd_sum(acc[t]);
+            if (lane == 0) P[(ulong(k) * nrows + row) * 8 + t] = v;
+        }
+    }
+}
+template [[host_name("grx_down_32_4")]] kernel decltype(grx_down<32, 4>) grx_down<32, 4>;
+template [[host_name("grx_down_32_2")]] kernel decltype(grx_down<32, 2>) grx_down<32, 2>;
+template [[host_name("grx_down_16_4")]] kernel decltype(grx_down<16, 4>) grx_down<16, 4>;
+template [[host_name("grx_down_16_2")]] kernel decltype(grx_down<16, 2>) grx_down<16, 2>;
+template [[host_name("grx_down_16_8")]] kernel decltype(grx_down<16, 8>) grx_down<16, 8>;
+template [[host_name("grx_down_32_8")]] kernel decltype(grx_down<32, 8>) grx_down<32, 8>;
+
+// one simdgroup per (row, token): grid (nrows, n_tok), 32 threads; lane k holds chunk k (KS <= 32), the chunks of a
+// stream c (kpc = KS / hc consecutive lanes) summed by shuffles
+kernel void grx_red(device const float* P [[buffer(0)]], device const float* S [[buffer(1)]], device float* lo [[buffer(2)]],
+                    device float* inject [[buffer(3)]], device float* rsb [[buffer(4)]], constant GrxArgs& a [[buffer(5)]],
+                    uint3 tg [[threadgroup_position_in_grid]], ushort lane [[thread_index_in_simdgroup]]) {
+    const int r = int(tg.x), t = int(tg.y), nrows = int(a.nrows), hc = int(a.hc), ks = int(a.ks), kpc = ks / hc;
+    float p = 0.0f, s2 = 0.0f;
+    if (lane < ks) {
+        p = P[(ulong(lane) * nrows + r) * 8 + t];
+        s2 = S[lane * 8 + t];
+    }
+    for (int off = 1; off < kpc; off <<= 1) {
+        p += simd_shuffle_xor(p, ushort(off));
+        s2 += simd_shuffle_xor(s2, ushort(off));
+    }
+    const float rs = rsqrt(s2 / float(a.n_embd) + a.eps);
+    float v = 0.0f;
+    for (int c = 0; c < hc; ++c) v = fma(simd_shuffle(rs, ushort(c * kpc)), simd_shuffle(p, ushort(c * kpc)), v);
+    const float rsl = simd_shuffle(rs, ushort(min(int(lane), hc - 1) * kpc));
+    if (r == 0 && lane < hc) rsb[t * hc + lane] = rsl;
+    if (lane == 0) {
+        if (r < int(a.hc_lr)) {
+            const float z = v / float(hc);
+            lo[t * int(a.hc_lr) + r] = z / (1.0f + exp(-z));
+        } else {
+            inject[t * hc + r - int(a.hc_lr)] = v;
+        }
+    }
+}
+
+// gr_up_f (Q8_0, no prefetch) with the epilogue applying the pending write to R and forming xn from R, w_norm, rs
+kernel void grx_up(device const uchar* w_up [[buffer(0)]], device const float* lo [[buffer(1)]],
+                   device float* R [[buffer(2)]], device const float* bo [[buffer(3)]], device const float* inj [[buffer(4)]],
+                   device const float* w_norm [[buffer(5)]], device const float* rsb [[buffer(6)]],
+                   device float* xp [[buffer(7)]], constant GrArgs& a [[buffer(8)]],
+                   uint3 tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]],
+                   ushort lane [[thread_index_in_simdgroup]], ushort tid [[thread_index_in_threadgroup]]) {
+    constexpr int F = T_Q8_0;
+    threadgroup float gate[8][4][16];
+    threadgroup float msum[8][16];
+    threadgroup uint notab[1];
+    const int n = int(a.n_embd), c = sg >> 1, dl = 8 * (sg & 1) + lane / 4, li = lane & 3;
+    const int d = int(tg.x) * 16 + dl;
+    constexpr int UNIT = fmt<F>::UNIT;
+    device const uchar* w = w_up + ulong(c * n + d) * (a.hc_lr / fmt<F>::QK * fmt<F>::BB);
+    const int U = int(a.hc_lr) / UNIT;
+    float acc[8];
+    for (int t = 0; t < 8; ++t) acc[t] = 0.0f;
+    for (int u = li; u < U; u += 4) {
+        float q[UNIT];
+        float4 sc;
+        Dec<F>::run(w, u, q, sc, notab);
+        for (int t = 0; t < GR_NTOK; ++t) {
+            float xs[UNIT], xsum[2] = {0.0f, 0.0f};
+            for (int k = 0; k < UNIT; k += 16) load16(lo + t * int(a.hc_lr) + UNIT * u + k, xs + k);
+            acc[t] += unit_combine<UNIT>(q, sc, xs, xsum);
+        }
+    }
+    for (int t = 0; t < GR_NTOK; ++t) {
+        const float v = lane_sum<4>(acc[t]);
+        if (li == 0) gate[t][c][dl] = 1.0f / (1.0f + exp(-v));
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const int t = tid / 16, j = tid & 15;
+    if (t < GR_NTOK) {
+        const int dd = int(tg.x) * 16 + j;
+        const int hc = int(a.hc);
+        float m = 0.0f;
+        for (int cc = 0; cc < hc; ++cc) {
+            device float* rp = R + (t * hc + cc) * n + dd;
+            float rv = *rp;
+            if (a.apply) {
+                const float g = 2.0f / (1.0f + exp(-inj[t * hc + cc] / float(hc)));
+                rv = fma(bo[t * n + dd], g, rv);
+                *rp = rv;
+            }
+            const float xnv = rv * w_norm[cc * n + dd] * rsb[t * hc + cc];
+            m = fma(xnv, gate[t][cc][j], m);
+        }
+        m = m / float(hc);
+        const uint plane = a.n_tok * uint(n);
+        device float* raw = xp + t * n + dd;
+        const float q2s[8] = {1.0f, 0.25f, 0.0625f, 0.015625f, 0.00390625f, 0.0009765625f, 0.000244140625f,
+                              0.00006103515625f};
+        const float p4s[4] = {1.0f, 0.00390625f, 1.52587890625e-05f, 5.9604644775390625e-08f};
+        raw[0] = m;
+        raw[plane] = m * q2s[j & 7];
+        raw[2 * plane] = m * p4s[j & 3];
+        raw[3 * plane] = (j & 1) ? m * 0.00390625f : m;
+        if (xh16) put_x16(xp, plane, t * n + dd, j, m);
+        msum[t][j] = m;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (t < GR_NTOK && j == 0) {
+        float s0 = 0.0f, s1 = 0.0f;
+        for (int k = 0; k < 16; k += 2) { s0 += msum[t][k]; s1 += msum[t][k + 1]; }
+        xp[4 * a.n_tok * uint(n) + t * (n / 16) + tg.x] = s0 + s1;
+    }
+}
