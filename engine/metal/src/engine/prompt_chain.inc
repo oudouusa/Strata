@@ -93,7 +93,7 @@ bool Window::pc_setup(int C) {
         const char* e6 = std::getenv("STRATA_PROMPT_V6");
         const int ms = types_ok ? (e6 ? std::atoi(e6) : 4) : 0;   // on by default (STRATA_PROMPT_V6=0 off, 2..4 = the group size)
         if (ms >= 2) {
-            b.v6 = true; b.ms = std::min(ms, 4); b.tm = 16; b.gu3[0] = b.dn3[0] = 16;
+            b.v6 = true; b.ms = std::min(ms, 8);   // 12/01 local: up to 8 b.tm = 16; b.gu3[0] = b.dn3[0] = 16;
             if (!std::getenv("STRATA_PROMPT_GU")) { b.gu3[1] = 16; b.gu3[2] = 32; b.gu3[3] = 4; }   // measured (moe_mm_parity, T 2048): the accumulators of MS subtiles x gate/up need the narrow tile
             if (!std::getenv("STRATA_PROMPT_DN")) { b.dn3[1] = 32; b.dn3[2] = 32; b.dn3[3] = 4; }
         }
@@ -582,10 +582,34 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
 
 bool Window::prompt(const int64_t* tokens, int64_t n, int64_t pos0,
                     const std::function<bool(const float*, int64_t, int64_t, std::string&)>& on_chunk, std::string& err) {
-    static const int C = [] {
+    static const int C0 = [] {
         const char* e = std::getenv("STRATA_METAL_PROMPT_CHUNK");
         return std::max(64, std::min(8192, e ? std::atoi(e) : 2048));
     }();
+    // 12/01 (local): a long prompt (n >= STRATA_METAL_PROMPT_LONG_MIN) runs in chunks of STRATA_METAL_PROMPT_CHUNK_LONG rows;
+    // a short one keeps C (two chunks overlap their host rows, which a single big chunk cannot).  Unset: C everywhere.
+    static const int CL = [] {
+        const char* e = std::getenv("STRATA_METAL_PROMPT_CHUNK_LONG");
+        return e ? std::max(64, std::min(8192, std::atoi(e))) : 0;
+    }();
+    static const int64_t LMIN = [] { const char* e = std::getenv("STRATA_METAL_PROMPT_LONG_MIN"); return e ? (int64_t) std::atoll(e) : (int64_t) 8192; }();
+    const int C = (CL > 0 && n >= LMIN) ? CL : C0;
+    {   // 12/01 local (STRATA_RESIDENCY=1): how much of the mapped model is in memory at the start of a prompt (mincore on 1 MiB
+        // samples every 64 MiB), the page-in a request may have to wait for after another program (H3) took the memory
+        static const bool rz = std::getenv("STRATA_RESIDENCY") != nullptr;
+        if (rz && f_.map && f_.map_bytes > 0) {
+            const double r0 = now_ms();
+            const size_t pg = (size_t) getpagesize(), win = 1u << 20, step = 64u << 20;
+            std::vector<char> vec(win / pg + 1);
+            size_t in = 0, all = 0;
+            for (size_t o = 0; o + win <= f_.map_bytes; o += step) {
+                if (mincore((char*) f_.map + o, win, vec.data()) != 0) continue;
+                for (size_t i = 0; i < win / pg; ++i) { ++all; in += (vec[i] & 1) ? 1 : 0; }
+            }
+            std::fprintf(stderr, "strata residency: %.1f%% of the model file's pages in memory (sampled %zu pages in %.1f ms), prompt %lld tokens at %lld\n",
+                         all ? 100.0 * (double) in / (double) all : 0.0, all, now_ms() - r0, (long long) n, (long long) pos0);
+        }
+    }
     if (!pc_setup((int) std::min<int64_t>(C, std::max<int64_t>(n, 64)))) { err = "metal prompt: setup failed"; return false; }
     const double t0 = now_ms();
     pb_.gpu_ms = pb_.host_ms = pb_.mtp_ms = pb_.hidden_ms = pb_.emb_ms = pb_.ple_ms = 0;

@@ -14430,7 +14430,17 @@ int main(int argc, char** argv) {
                         cannot_help_note = note;
                     }
                 }
-                if (!fits) {
+                // 12/01 local (STRATA_PARK_SPILL_SHORT, default on): short of RAM, the snapshot is still captured and written straight to the
+                // SSD tier (then freed) instead of thrown away - the next turn reads it back in seconds instead of reading the prompt
+                // again (measured in the log: 67K tokens, 27-130 s while H3 held the memory).  The capture needs its bytes for that moment.
+                static const bool spill_short = !(std::getenv("STRATA_PARK_SPILL_SHORT") && std::string(std::getenv("STRATA_PARK_SPILL_SHORT")) == "0");
+                bool force_spill = false;
+                if (!fits && spill_short && spill.enabled() && n_st == 0 && mem && mem->available > (uint64_t) additional + (256ull << 20)) {
+                    force_spill = true;
+                    std::fprintf(stderr, "strata serve: conversation cache: short of RAM for parking (need %zu MiB plus %lld MiB floor, %s): "
+                                         "captured for the SSD tier instead\n", additional >> 20, (long long) o.conversation_cache_min_free_mib,
+                                 ram_note(mem).c_str());
+                } else if (!fits) {
                     std::fprintf(stderr, "strata serve: conversation cache: skip parking (physical RAM admission; need %zu MiB plus %lld MiB floor, %s; evicted %zu, %zu still parked%s%s)\n",
                                  additional >> 20, (long long) o.conversation_cache_min_free_mib, ram_note(mem).c_str(),
                                  evicted, conversations.size(),
@@ -14470,6 +14480,11 @@ int main(int argc, char** argv) {
                 for (ConvCheckpoint& c : storage) ckpt_pool.give(std::move(c));
                 if (!saved) return false;
                 pool_topup();   // what the park took (and what moved out) is allocated again, in the background
+                if (force_spill) {
+                    if (!spill_put(image, "short of RAM for parking"))
+                        std::fprintf(stderr, "strata serve: conversation cache: skip parking (short of RAM, and the SSD tier did not take it)\n");
+                    return true;
+                }
                 for (size_t k = 0; k < n_st; ++k) {   // the later stages (the last one with the draft layer's K/V)
                     auto& st = stages[k];
                     const strata::core::OnDevice on(st->dev);
@@ -19561,7 +19576,10 @@ int main(int argc, char** argv) {
                     std::string why;
                     try {
                         strata::core::SessionReadLimits limits;
-                        const uint64_t floor = (uint64_t) o.conversation_cache_min_free_mib << 20;
+                        // 12/01 local: STRATA_SPILL_READ_FLOOR_MIB lowers the RAM floor of a read back (the alternative is reading the
+                        // whole prompt again, tens of seconds; the image's own bytes are still required)
+                        static const int64_t rfloor = std::getenv("STRATA_SPILL_READ_FLOOR_MIB") ? std::atoll(std::getenv("STRATA_SPILL_READ_FLOOR_MIB")) : -1;
+                        const uint64_t floor = (uint64_t) (rfloor >= 0 ? rfloor : o.conversation_cache_min_free_mib) << 20;
                         pools_budget.shrink((size_t) -1);
                         limits.admit = [floor, &o](uint64_t need, std::string& w) {
                             const auto mem = strata::core::sample_host_memory();
@@ -22638,22 +22656,27 @@ int main(int argc, char** argv) {
             auto draft_df2 = [&](int a_) -> bool {
                 int32_t dd[strata::core::Dflash2Drafter::kDrafts];
                 float pp[strata::core::Dflash2Drafter::kDrafts];
+                // 12/01 local: the window's first token is known before the draft: its PLE rows are read while the drafter runs
+                // (STRATA_PLE_EARLY=0: after the draft, as before)
+                static const bool ple_early = !(std::getenv("STRATA_PLE_EARLY") && std::string(std::getenv("STRATA_PLE_EARLY")) == "0");
+                const bool ple_pf = ss.ple.ready() && ss.ple.table != nullptr;
+                int32_t prev[2] = {ss.ple_prev[0], ss.ple_prev[1]};
+                auto pf = [&](int32_t tok) {
+                    uint32_t rows16[strata::kernels::PLE_N_HEADS];
+                    strata::kernels::ngram_rows(&tok, prev, 1, ss.ple.consts, rows16);
+                    prev[0] = prev[1];
+                    prev[1] = tok;
+                    ss.ple.table->prefetch_rows(rows16);
+                };
+                if (ple_pf && ple_early) pf(outv[(size_t) a_]);
                 const float* tp = df2_win_taps(a_ + 1, err);
                 if (tp == nullptr || !df2.draft(tp, a_ + 1, p, outv[(size_t) a_], dd, pp, err)) return false;
                 for (size_t i = 0; i < drafts.size() && i < (size_t) strata::core::Dflash2Drafter::kDrafts; ++i) { drafts[i] = dd[i]; dprob[i] = pp[i]; }
-                if (ss.ple.ready() && ss.ple.table != nullptr) {   // the PLE rows of the next window's tokens, read ahead (as the MTP's draft does)
+                if (ple_pf) {   // the PLE rows of the next window's tokens, read ahead (as the MTP's draft does)
                     int n_pf = 0;
                     const int cap = std::min<int>(S_mtp, (int) drafts.size() + 1);
                     for (int t = 1; t < cap && (req_spec_min_p <= 0.0 || dprob[(size_t) t - 1] >= (float) req_spec_min_p); ++t) ++n_pf;
-                    int32_t prev[2] = {ss.ple_prev[0], ss.ple_prev[1]};
-                    auto pf = [&](int32_t tok) {
-                        uint32_t rows16[strata::kernels::PLE_N_HEADS];
-                        strata::kernels::ngram_rows(&tok, prev, 1, ss.ple.consts, rows16);
-                        prev[0] = prev[1];
-                        prev[1] = tok;
-                        ss.ple.table->prefetch_rows(rows16);
-                    };
-                    pf(outv[(size_t) a_]);
+                    if (!ple_early) pf(outv[(size_t) a_]);
                     for (int i = 0; i < n_pf; ++i) pf(drafts[(size_t) i]);
                 }
                 return true;
@@ -24960,6 +24983,19 @@ int main(int argc, char** argv) {
                 if (wait_commit_first && !ver.wait_commit(err)) return false;
                 int32_t dd[strata::core::Dflash2Drafter::kDrafts];
                 float pp[strata::core::Dflash2Drafter::kDrafts];
+                // 12/01 local: the window's first token is known before the draft: its PLE rows are read while the drafter runs
+                // (STRATA_PLE_EARLY=0: after the draft, as before)
+                static const bool ple_early = !(std::getenv("STRATA_PLE_EARLY") && std::string(std::getenv("STRATA_PLE_EARLY")) == "0");
+                const bool ple_pf = ss.ple.ready() && ss.ple.table != nullptr;
+                int32_t pprev[2] = {ss.ple_prev[0], ss.ple_prev[1]};
+                auto pf_one = [&](int32_t tok) {
+                    uint32_t rows16[strata::kernels::PLE_N_HEADS];
+                    strata::kernels::ngram_rows(&tok, pprev, 1, ss.ple.consts, rows16);
+                    pprev[0] = pprev[1];
+                    pprev[1] = tok;
+                    ss.ple.table->prefetch_rows(rows16);
+                };
+                if (ple_pf && ple_early) pf_one(outv[(size_t) a_]);
                 if (!df2.draft(ver.tap_dev(), a_ + 1, p, outv[(size_t) a_], dd, pp, err)) return false;
                 for (size_t i = 0; i < drafts.size() && i < (size_t) strata::core::Dflash2Drafter::kDrafts; ++i) { drafts[i] = dd[i]; dprob[i] = pp[i]; }
                 // what the MTP does while it drafts: the PLE rows of the tokens the next window will hold are read ahead
@@ -24973,16 +25009,8 @@ int main(int argc, char** argv) {
                         else if (o.spec_min_p > 0.0 && dprob[(size_t) t - 1] < (float) o.spec_min_p) break;
                         ++n_pf;
                     }
-                    int32_t prev[2] = {ss.ple_prev[0], ss.ple_prev[1]};
-                    auto pf = [&](int32_t tok) {
-                        uint32_t rows16[strata::kernels::PLE_N_HEADS];
-                        strata::kernels::ngram_rows(&tok, prev, 1, ss.ple.consts, rows16);
-                        prev[0] = prev[1];
-                        prev[1] = tok;
-                        ss.ple.table->prefetch_rows(rows16);
-                    };
-                    pf(outv[(size_t) a_]);
-                    for (int i = 0; i < n_pf; ++i) pf(drafts[(size_t) i]);
+                    if (!ple_early) pf_one(outv[(size_t) a_]);
+                    for (int i = 0; i < n_pf; ++i) pf_one(drafts[(size_t) i]);
                 }
                 return true;
             }

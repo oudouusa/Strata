@@ -513,7 +513,7 @@ private:
     // share a barrier are inside the numbers.  Also the weight bytes read per part (dense from the tensor table, experts from the routed ids of
     // every layer: the distinct experts) and the GB/s each part reaches.  STRATA_METAL_STEPPROF_OUT=path: one line per group.
     void stepprof(const std::vector<mtl::Dispatch>& ds, int Tn);
-    void fold(std::vector<mtl::Dispatch>& ds, int n_keep, int hp);
+    void fold(std::vector<mtl::Dispatch>& ds, int n_keep, int hp, std::vector<int>* layers = nullptr);
     // the encoded window per (T, head, hp_): built once, then only the positions are patched (the host's encode cost)
     struct Cached {
         std::vector<mtl::Dispatch> ds;
@@ -1103,11 +1103,25 @@ void Window::gr_read(std::vector<mtl::Dispatch>& ds, const std::string& pre, boo
     static const bool hcld = std::getenv("STRATA_METAL_HCLD") && std::string(std::getenv("STRATA_METAL_HCLD")) == "1";   // OFF (measured -10.9%, 4 of 4 rounds, M5 Max UD-Q4_K_XL): the HC kernels' units loaded two or three at a time, bitwise the same; registers and occupancy, as the earlier gemvu / moeu unrolls
     const char* dn = q8 ? (injf ? (hcld ? "gr_downp_q8f_8_8" : "gr_down_q8f_8_8") : (hcld ? "gr_downp_q8_8_8" : "gr_down_q8_8_8"))
                         : (injf ? (hcld ? "gr_downp_bf16f_8_8" : "gr_down_bf16f_8_8") : "gr_down_8_8");
-    d2.p = P(lib_, dn, mtl::Constants().i(1, ntok), std::string(dn) + "#" + std::to_string(ntok));
+    // 12/01 local: STRATA_GRD=S,K picks gr_down_q8_S_K (S simdgroups, K-split K: S/K rows a threadgroup share its xn loads;
+    // K = 8 keeps the sums' order, so the same bits)
+    static const std::pair<int, int> grd = [] {
+        const char* e = std::getenv("STRATA_GRD");
+        int s_ = 8, k_ = 8;
+        if (e) std::sscanf(e, "%d,%d", &s_, &k_);
+        return std::make_pair(s_, k_);
+    }();
+    std::string dns = dn;
+    int grs = 1;
+    if (q8 && !injf && !hcld && (grd.first != 8 || grd.second != 8)) {
+        dns = "gr_down_q8_" + std::to_string(grd.first) + "_" + std::to_string(grd.second);
+        grs = grd.first / grd.second;
+    }
+    d2.p = P(lib_, dns, mtl::Constants().i(1, ntok), dns + "#" + std::to_string(ntok));
     d2.args = {mtl::Arg::B(*bd, od), mtl::Arg::B(*bi, oi), mtl::Arg::B(xn_), mtl::Arg::B(lo_),
                mtl::Arg::B(inj_[1 - cur_inj_]), mtl::Arg::V(a)};
-    d2.grid[0] = LR + HC;
-    d2.tg[0] = 256;
+    d2.grid[0] = (LR + HC + grs - 1) / grs;
+    d2.tg[0] = 32 * grd.first;
     push(ds, d2);
     mtl::Dispatch d3;
     const char* up = q8 ? (hcld ? "gr_upp_q8" : "gr_up_q8") : "gr_up";
@@ -1510,7 +1524,14 @@ bool Window::run(int Tn, const int32_t* tokens, int64_t pos0, bool head, int32_t
             strata::kernels::ngram_rows(&tokens[t], prev, 1, main_ss_->ple.consts, rows + t * strata::kernels::PLE_N_HEADS);
             if (!rows_) { prev[0] = prev[1]; prev[1] = tokens[t]; }
         }
+        static const bool hp = std::getenv("STRATA_HOSTPRE_PROF") != nullptr;
+        const double tg0 = hp ? now_ms() : 0;
         if (!main_ss_->ple.table->gather_batch(rows, (size_t) Tn, emb_.as<float>(), err)) return false;
+        if (hp) {
+            static double emb = 0, gat = 0; static long n = 0;
+            emb += tg0 - t0; gat += now_ms() - tg0;
+            if (++n % 200 == 0) std::fprintf(stderr, "strata hostpre: %ld windows, embeddings+ngram %.3f ms, PLE gather %.3f ms (mean); %s\n", n, emb / n, gat / n, main_ss_->ple.table->io_report().c_str());
+        }
     }
     tp_pre_ = now_ms();
     const bool sel = !(fuse_ && pos0 + Tn <= G_BUD);
@@ -1565,7 +1586,17 @@ bool Window::run(int Tn, const int32_t* tokens, int64_t pos0, bool head, int32_t
     cuts_ = stream_ ? &cw.cuts : nullptr;
     std::vector<mtl::Dispatch>& ds = cw.ds;
     nb_ = false;
-    if (fold_n > 0) fold(ds, fold_n, 1 - hp_);   // the last window's commit (hp_ already turned)
+    // 12/01 local (STRATA_FOLD_SPREAD, default on): each GDN layer's fold of the last commit is not run up front as one group;
+    // it joins the first barrier group of the layer before it (it only has to finish before that layer's own projections write
+    // qkvL_/alL_/beL_/zL_ and its step reads the state), so the folds' state traffic overlaps the small, latency-bound groups.
+    static const bool spread = std::getenv("STRATA_FOLD_SPREAD") && std::string(std::getenv("STRATA_FOLD_SPREAD")) == "1";   // measured: no gain (off)
+    std::vector<mtl::Dispatch> fds;
+    std::vector<int> flayer;
+    std::vector<size_t> lstart((size_t) G_NL + 1, 0);
+    if (fold_n > 0) {
+        if (spread && !rows_ && !stream_) fold(fds, fold_n, 1 - hp_, &flayer);
+        else fold(ds, fold_n, 1 - hp_);   // the last window's commit (hp_ already turned)
+    }
     if (ple_on_) {
         xprep(ds, emb_, XE_, N);
         gemv(ds, T("blk.1.ple_key.weight"), XE_, pkey_, G_HCD, Tn);
@@ -1573,6 +1604,7 @@ bool Window::run(int Tn, const int32_t* tokens, int64_t pos0, bool head, int32_t
         gemv(ds, T("blk.1.ple_value.weight"), XE_, pval_, N, Tn);
     }
     cur_inj_ = 0;
+    lstart[0] = ds.size();
     layer(ds, 0, Tn, pos0);
     if (ple_on_) {
         // layer 0's FFN write applied to R (gr_norm with apply writes R back; its xn is not used)
@@ -1611,7 +1643,22 @@ bool Window::run(int Tn, const int32_t* tokens, int64_t pos0, bool head, int32_t
         g4.grid[0] = HC * N / 256; g4.grid[1] = Tn; g4.tg[0] = 256;
         push(ds, g4);
     }
-    for (int l = 1; l < G_NL; ++l) layer(ds, l, Tn, pos0);
+    for (int l = 1; l < G_NL; ++l) { lstart[(size_t) l] = ds.size(); layer(ds, l, Tn, pos0); }
+    if (!fds.empty()) {   // the spread folds, inserted from the back so the earlier positions stay valid
+        std::vector<std::pair<size_t, size_t>> at;   // (position, fold index)
+        for (size_t i = 0; i < fds.size(); ++i) {
+            const int l = flayer[i];
+            const size_t pos = l == 0 ? 1 : lstart[(size_t) l - 1] + 1;   // after the first dispatch of the window / of the layer before
+            at.push_back({pos, i});
+        }
+        std::stable_sort(at.begin(), at.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+        for (const auto& [pos, i] : at) {
+            mtl::Dispatch d = fds[i];
+            d.barrier = false;
+            ds.insert(ds.begin() + (std::ptrdiff_t) pos, d);
+            for (auto& q : cw.qsa) if ((size_t) q.first >= pos) ++q.first;   // the recorded QSA dispatches move with the insert
+        }
+    }
     // ---- the final mixer and the head
     gr_read(ds, "output_hc", true, XA_, true, Tn);
     if (head) gemv(ds, T("output.weight"), XA_, lm_, (size_t) n_vocab_, Tn);
@@ -1976,6 +2023,18 @@ void Window::stepprof(const std::vector<mtl::Dispatch>& ds, int Tn) {
     }
     std::vector<double> t(m + 1);
     for (size_t j = 0; j <= m; ++j) { std::sort(tp[j].begin(), tp[j].end()); t[j] = tp[j][tp[j].size() / 2]; }
+    if (std::getenv("STRATA_STEPPROF_DUMP")) {   // 12/01 local: every barrier group's own time and its dispatches (names, grids)
+        for (size_t j = 0; j < m; ++j) {
+            std::string names;
+            for (size_t i = gs[j]; i < gs[j + 1]; ++i) {
+                const auto& d = ds[i];
+                char b[160];
+                std::snprintf(b, sizeof b, " %s[%u,%u,%u/%u]", pname.count(d.p) ? pname[d.p].c_str() : "?", d.grid[0], d.grid[1], d.grid[2], d.tg[0]);
+                names += b;
+            }
+            std::fprintf(stderr, "strata stepdump: g%zu %.4f ms:%s\n", j, t[j + 1] - t[j], names.c_str());
+        }
+    }
     // distinct experts per layer
     std::vector<int> distinct;
     double expert_total = 0;
@@ -2123,7 +2182,7 @@ bool Window::finish(int Tn, const int32_t* tokens, int64_t pos0, bool head, int3
     return true;
 }
 
-void Window::fold(std::vector<mtl::Dispatch>& ds, int n_keep, int hp) {
+void Window::fold(std::vector<mtl::Dispatch>& ds, int n_keep, int hp, std::vector<int>* layers) {
     const size_t off = 0;
     for (int l = 0; l < G_NL; ++l) {
         if (l % G_QI == G_QI - 1) continue;
@@ -2142,6 +2201,7 @@ void Window::fold(std::vector<mtl::Dispatch>& ds, int n_keep, int hp) {
         d.grid[0] = G_HV;
         d.tg[0] = 512;
         push(ds, d);
+        if (layers) layers->push_back(l);
         // The first fold must barrier against whatever the caller last wrote into qkvL_/alL_/beL_/zL_ (the window's
         // own projections): setting nb_ before the push cleared the caller's `nb_ = false` and let the fold read the
         // previous chunk's projections, committing them into the recurrent state.  Folds after the first are
