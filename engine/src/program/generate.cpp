@@ -208,6 +208,10 @@ void set_batch_slots(int n);   // metal/src/engine/window.cpp: how many --batch 
 bool window_slot_copy_main(bool into_slot, int slot, int64_t upto, bool kv_only, std::string& err);
 std::string draft_vocab_default();   // metal/src/engine/window.cpp: the packaged default draft subset (data/draft_vocab.bin)
 bool draft_vocab_whole_head();       // STRATA_METAL_DRAFT_VOCAB=full
+// 12/02 local: the looped adapter's extra pass on (thinking) or off (one pass, the stock forward) for the next windows;
+// false when no adapter is loaded (loop.inc)
+bool window_loop_set(bool on);
+bool window_loop_loaded();
 }
 #endif
 
@@ -4879,6 +4883,16 @@ int main(int argc, char** argv) {
                              (long long) o.conversation_cache_min_free_mib);
             }
         }
+    }
+    // 12/02 local: the looped adapter (STRATA_LOOP_ADAPTER, metal/src/engine/loop.inc) appends its extra pass's states to
+    // the session (Window::lp_extend_session), so parked conversations carry them; STRATA_LOOP_NOPARK=1 runs without
+    // parked conversations as the first port did
+    if (o.serve && o.conversation_cache_slots > 0 && std::getenv("STRATA_LOOP_ADAPTER") != nullptr &&
+        std::getenv("STRATA_LOOP_NOPARK") && std::string(std::getenv("STRATA_LOOP_NOPARK")) == "1" &&
+        !(std::getenv("STRATA_LOOP_PASSES") && std::atoi(std::getenv("STRATA_LOOP_PASSES")) <= 1)) {
+        std::fprintf(stderr, "strata loop: --conversation-cache-slots %d -> 0 (no parked conversations with the looped adapter)\n",
+                     o.conversation_cache_slots);
+        o.conversation_cache_slots = 0;
     }
     if (o.serve && o.conversation_cache_mib > 0 && (o.prompt_cache == 0 || o.conversation_cache_slots == 0))
         std::fprintf(stderr, "strata serve: warning: conversation caching is disabled by %s\n",
@@ -18970,6 +18984,7 @@ int main(int argc, char** argv) {
             std::string req_bias_text;
             bool req_bias_present = false;
             int req_cvec = 1;   // cvec=0|1: a loaded control vector for this request (on when absent)
+            int req_loop = 1;   // 12/02 local: loop=0|1, the looped adapter's extra pass for this request (the server: 0 = no thinking)
             // logprobs=K (0..20): after each "T id" an "LP logprob id:logprob ..." line.
             // -1 (absent) = no LP lines, so a server that never asks sees today's output.
             int req_logprobs = -1;
@@ -19023,6 +19038,7 @@ int main(int argc, char** argv) {
                     if (key == "logit_bias") { req_bias_text = tok.substr(eq + 1); req_bias_present = true; }
                     else if (key == "pen_from") req_pen_from = std::atoll(tok.c_str() + eq + 1);
                     else if (key == "cvec") req_cvec = std::atoi(tok.c_str() + eq + 1);
+                    else if (key == "loop") req_loop = std::atoi(tok.c_str() + eq + 1);
                     else if (key == "ckpt") req_ckpt = std::atoi(tok.c_str() + eq + 1) != 0;
                     else if (key == "prefill") req_prefill_only = std::atoi(tok.c_str() + eq + 1) != 0;
                     else if (key == "pin") req_pin = std::max<long long>(0, std::atoll(tok.c_str() + eq + 1));
@@ -19283,7 +19299,14 @@ int main(int argc, char** argv) {
                     if ((int32_t) ids[(size_t) i] != pre[(size_t) i]) return false;
                 return imgs_below(req_imgs, L) == pre_imgs;
             };
-            const bool want_cvec = strata::kernels::cvec().loaded() ? req_cvec != 0 : true;
+            bool want_cvec = strata::kernels::cvec().loaded() ? req_cvec != 0 : true;
+#if defined(STRATA_GPU_METAL)
+            // 12/02 local: with the looped adapter (and no control vector) the cache key that keeps conversations read
+            // with and without the control vector apart keeps them apart by the adapter's passes instead: a request without
+            // thinking (loop=0) runs one pass (the stock forward), and its live session, checkpoints and parked images are
+            // never continued by a looped request, nor the reverse (the stock layers past the core differ between the two)
+            if (!strata::kernels::cvec().loaded() && strata::metal_engine::window_loop_loaded()) want_cvec = req_loop != 0;
+#endif
             // the last request's final commit may still be running on the verifier's stream (set_commit_async):
             // everything below reads, restores or zeroes the session from other streams and the host (the end of the
             // last request waited already; this covers a request that ended on an error path)
@@ -20188,6 +20211,9 @@ int main(int argc, char** argv) {
                 cvec_cached = want_cvec;
             }
             if (strata::kernels::cvec().loaded()) strata::kernels::cvec_set_enabled(want_cvec);
+#if defined(STRATA_GPU_METAL)
+            else if (strata::metal_engine::window_loop_loaded()) strata::metal_engine::window_loop_set(want_cvec);
+#endif
             // this request rewrites every cell from `resume` on, so a checkpoint past it (or not on this prompt's
             // path) no longer has its cells; the ones kept are prefixes of both the old tokens and the new
             auto off_path = [&](const ConvCheckpoint& c) {

@@ -136,10 +136,29 @@ bool conversation_state_sizes(const ModelGeometry& g, ConversationStateSizes& z,
     return true;
 }
 
+#if defined(STRATA_GPU_METAL)
+}  // namespace strata::core
+namespace strata::metal_engine {
+// the looped adapter (metal/src/engine/loop.inc): the extra core pass's own GDN rows / QSA states, which the window
+// appends to the session it binds (after the stock ones), so a conversation's images carry them; 0 / 0 without it
+void window_extra_layers(int64_t& gdn, int64_t& qsa);
+}  // namespace strata::metal_engine
+namespace strata::core {
+#endif
+
 bool conversation_session_sizes(const ModelGeometry& g, const SessionState& ss, ConversationStateSizes& z,
                                 std::string& error) {
     if (!conversation_state_sizes(g, z, error)) return false;
-    const int64_t n_gdn = g.n_gdn_layers(), n_qsa = g.n_qsa_layers();
+    int64_t n_gdn = g.n_gdn_layers(), n_qsa = g.n_qsa_layers();
+    const int64_t per_gdn = n_gdn > 0 ? (int64_t) (z.gdn / (size_t) n_gdn) : 0;
+#if defined(STRATA_GPU_METAL)
+    {   // (the looped adapter's extra pass: more owned rows / states than the geometry's layers)
+        int64_t xg = 0, xq = 0;
+        strata::metal_engine::window_extra_layers(xg, xq);
+        n_gdn += xg; n_qsa += xq;
+        if (xg > 0) z.gdn = (size_t) per_gdn * (size_t) n_gdn;
+    }
+#endif
     if (ss.gdn_alloc < 0 || ss.gdn_alloc > n_gdn || ss.qsa_ord0 < 0 || ss.qsa_alloc < 0 ||
         ss.qsa_ord0 > n_qsa || ss.qsa_alloc > n_qsa - ss.qsa_ord0)
         return fail(error, "invalid session layer carve");
