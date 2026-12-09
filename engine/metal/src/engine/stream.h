@@ -48,8 +48,8 @@ public:
     // needs only the descriptor, and a model whose first block has no routed experts (hy4-flash's leading dense
     // block) cannot pass open(); open() calls this first, so the Qwen path is unchanged.
     bool open_file(const std::string& path, std::string& err);
-    // Qwen's geometry: 48 ordinals whose GGUF prefixes are "blk.0." .. "blk.47." (ordinal == block id).
-    bool open(const gguf::File& f, std::string& err);
+    // Qwen has routed experts in every block, so the ordinal equals the block id.
+    bool open(const gguf::File& f, int layers, std::string& err);
     // `block_prefix[o]` is the GGUF name prefix of expert ordinal o ("blk.7."), so a model whose experts do not
     // start at block 0, or do not cover every block, passes its own mapping (see the header comment).  The
     // routed-expert count comes from `block_prefix[0]`'s gate tensor.

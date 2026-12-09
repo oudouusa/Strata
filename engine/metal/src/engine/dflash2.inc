@@ -24,7 +24,7 @@ bool Window::taps_enable(const std::vector<int>& layers, std::string& err) {
     if (layers.empty()) { err = "metal taps: no layers"; return false; }
     for (int i = 0; i < 64; ++i) tap_slot_[i] = -1;
     for (size_t i = 0; i < layers.size(); ++i) {
-        if (layers[i] < 0 || layers[i] >= 47) { err = "metal taps: layer " + std::to_string(layers[i]) + " is out of range"; return false; }
+        if (layers[i] < 0 || layers[i] >= G_NL - 1) { err = "metal taps: layer " + std::to_string(layers[i]) + " is out of range"; return false; }
         tap_slot_[layers[i]] = (int) i;
     }
     {
@@ -94,6 +94,9 @@ struct Window::Df2 {
     std::map<std::string, uint64_t> scoff;      // a matrix's scales in wq
     uint64_t total = 0;
     int L = 5, NH = 32, NKV = 8, I = 7680, window = 2048, group = 16, rank = 256, mask_token = 0;
+    uint32_t kv_width() const { return NKV * 128; }
+    uint32_t query_width() const { return NH * 128; }
+    uint32_t conv_width() const { return 4 * N / group; }
     float theta = 10000.0f, eps = 1e-6f;
     std::vector<int> taps;
     // the head over the draft vocabulary
@@ -180,9 +183,11 @@ bool Window::df2_open(const std::string& path, std::string& err) {
     d->window = geti("window", 2048); d->group = geti("conv_group", 16); d->rank = geti("rank", 256); d->mask_token = geti("mask_token", 0);
     if (cfg.count("rope_theta")) d->theta = (float) std::atof(cfg["rope_theta"].c_str());
     if (cfg.count("eps")) d->eps = (float) std::atof(cfg["eps"].c_str());
-    if (geti("hidden", 0) != N || d->NH != 32 || d->NKV != 8 || geti("head_dim", 0) != 128 || d->rank != 256 || d->L > 8 || d->window + 16 > DF2_RING ||
-        d->I != 7680 || d->group != 16 || d->taps.empty()) {
-        err = "dflash2: the pack's shape is not the Flash-Next drafter this engine was written for";
+    const bool known_heads = (N == 2048 && d->NH == 16 && d->NKV == 2 && d->I == 6144)
+                          || (N == 2560 && d->NH == 32 && d->NKV == 8 && d->I == 7680);
+    if (geti("hidden", 0) != N || !known_heads || geti("head_dim", 0) != 128 || d->rank != 256 || d->L > 8 || d->window + 16 > DF2_RING ||
+        geti("block", 8) != DF2_ROWS || geti("conv_kernel", 2) != 2 || d->group != 16 || d->taps.empty()) {
+        err = "dflash2: the draft pack does not match the target geometry";
         return false;
     }
     df2_ = d.release();
@@ -387,20 +392,20 @@ bool Window::df2_bind(const std::string& vocab_file, std::string& err) {
         ref::dequant(te.type, (const uint8_t*) W_.ptr + te.offset + (size_t) d.mask_token * rb, d.mask_emb.data(), N);
     }
     // ---- buffers
-    for (int l = 0; l < d.L; ++l) { d.kring[l] = A((size_t) DF2_RING * 8 * 128 * 4); d.vring[l] = A((size_t) DF2_RING * 8 * 128 * 4); }
+    for (int l = 0; l < d.L; ++l) { d.kring[l] = A((size_t) DF2_RING * d.kv_width() * 4); d.vring[l] = A((size_t) DF2_RING * d.kv_width() * 4); }
     const size_t B = DF2_ROWS;
     d.ctxpos = A(4 * (size_t) DF2_CTX_MAX); d.rtctx = A(4 * (size_t) DF2_CTX_MAX * 128);
     d.dpos = A(4 * 8); d.rtd = A(4 * 8 * 128); d.bpos = A(4 * 8); d.rtb = A(4 * 8 * 128); d.anchor = A(4 * 8);
-    d.fcy = A(4 * B * N); d.hctx = A(4 * B * N); d.kc = A(4 * B * 1024); d.vc = A(4 * B * 1024);
-    d.h = A(4 * B * N); d.xn = A(4 * B * N); d.xc = A(4 * B * N); d.dyn = A(4 * B * 640);
-    d.q = A(4 * B * 4096); d.qn = A(4 * B * 4096); d.k = A(4 * B * 1024); d.v = A(4 * B * 1024); d.kblk = A(4 * B * 1024);
-    d.ao = A(4 * B * 4096); d.o = A(4 * B * N); d.gate = A(4 * B * d.I); d.up = A(4 * B * d.I); d.sw = A(4 * B * d.I);
+    d.fcy = A(4 * B * N); d.hctx = A(4 * B * N); d.kc = A(4 * B * d.kv_width()); d.vc = A(4 * B * d.kv_width());
+    d.h = A(4 * B * N); d.xn = A(4 * B * N); d.xc = A(4 * B * N); d.dyn = A(4 * B * d.conv_width());
+    d.q = A(4 * B * d.query_width()); d.qn = A(4 * B * d.query_width()); d.k = A(4 * B * d.kv_width()); d.v = A(4 * B * d.kv_width()); d.kblk = A(4 * B * d.kv_width());
+    d.ao = A(4 * B * d.query_width()); d.o = A(4 * B * N); d.gate = A(4 * B * d.I); d.up = A(4 * B * d.I); d.sw = A(4 * B * d.I);
     d.mlp = A(4 * B * N); d.fn = A(4 * (B + 1) * N); d.hsel = A(4 * 8 * 256);
-    d.xh = A(2 * (size_t) 8 * 12800 + 4096);
+    d.xh = A(2 * (size_t) B * std::max<size_t>(d.taps.size() * N, d.I) + 4096);
     d.logits = A(4 * (size_t) 8 * (size_t) d.nd);
     d.topval = A(4 * DF2_DRAFTS * 16); d.toptok = A(4 * DF2_DRAFTS * 16);
     d.tkv = A(4 * (size_t) DF2_DRAFTS * DF2_TOPB * 16); d.tki = A(4 * (size_t) DF2_DRAFTS * DF2_TOPB * 16);
-    d.part = A(4 * (size_t) DF2_MAXCH * 8 * 32 * 130);
+    d.part = A(4 * (size_t) DF2_MAXCH * B * d.NH * 130);
     d.outbuf = A(4 * 32);
     auto act = [&](int n) { Act x; x.n = n; x.b = A(4 * ((size_t) 4 * MAXT * n + (size_t) MAXT * n / 16)); return x; };
     d.A_fn = act(N);
@@ -520,23 +525,23 @@ void Window::df2_kv_list(std::vector<mtl::Dispatch>& ds, int n, const mtl::Buffe
     Df2& d = *df2_;
     for (int l = 0; l < d.L; ++l) {
         const std::string p = "layers." + std::to_string(l) + ".";
-        df2_mmn(ds, p + "self_attn.k_proj.weight", d.hctx, 0, N, d.kc, 1024, n, l > 0);
+        df2_mmn(ds, p + "self_attn.k_proj.weight", d.hctx, 0, N, d.kc, d.kv_width(), n, l > 0);
         nb_ = true;   // the V projection reads the same rows
-        df2_mmn(ds, p + "self_attn.v_proj.weight", d.hctx, 0, N, d.vc, 1024, n, true);
-        struct NrArgs { uint32_t in_stride, slot_mod, heads; float eps; uint32_t has_rope; } na{1024, (uint32_t) DF2_RING, 8, d.eps, 1};
+        df2_mmn(ds, p + "self_attn.v_proj.weight", d.hctx, 0, N, d.vc, d.kv_width(), n, true);
+        struct NrArgs { uint32_t in_stride, slot_mod, heads; float eps; uint32_t has_rope; } na{d.kv_width(), (uint32_t) DF2_RING, (uint32_t) d.NKV, d.eps, 1};
         mtl::Dispatch kn;
         kn.p = P(ldf2_, "df2_norm_rope", {}, "df2_norm_rope");
         kn.args = {mtl::Arg::B(d.kc), mtl::Arg::B(d.pack, d.ten.at(p + "self_attn.k_norm.weight").offset), mtl::Arg::B(pos, pos_off), mtl::Arg::B(rt, rt_off),
                    mtl::Arg::B(d.kring[l]), mtl::Arg::V(na)};
         kn.grid[0] = n;
-        kn.grid[1] = 8;
+        kn.grid[1] = d.NKV;
         kn.tg[0] = 128;
         push(ds, kn);
-        struct CopyArgs { uint32_t slot_mod, rows, cols; } ca{(uint32_t) DF2_RING, (uint32_t) n, 1024};
+        struct CopyArgs { uint32_t slot_mod, rows, cols; } ca{(uint32_t) DF2_RING, (uint32_t) n, d.kv_width()};
         mtl::Dispatch cp;
         cp.p = P(ldf2_, "df2_copy_rows", {}, "df2_copy_rows");
         cp.args = {mtl::Arg::B(d.vc), mtl::Arg::B(d.vring[l]), mtl::Arg::B(pos, pos_off), mtl::Arg::V(ca)};
-        cp.grid[0] = (n * 1024 + 255) / 256;
+        cp.grid[0] = (n * d.kv_width() + 255) / 256;
         cp.tg[0] = 256;
         nb_ = true;   // beside the K write
         push(ds, cp);
@@ -548,7 +553,7 @@ void Window::df2_block_list(std::vector<mtl::Dispatch>& ds) {
     Df2& d = *df2_;
     const int B = DF2_ROWS;
     auto conv = [&](const mtl::Buffer& x, const mtl::Buffer& dyn, size_t dyn_off, size_t base_off, const mtl::Buffer* resid, const mtl::Buffer& out) {
-        struct ConvArgs { uint32_t rows, H, group, dyn_stride, has_resid; } a{(uint32_t) B, (uint32_t) N, (uint32_t) d.group, 640, resid ? 1u : 0u};
+        struct ConvArgs { uint32_t rows, H, group, dyn_stride, has_resid; } a{(uint32_t) B, (uint32_t) N, (uint32_t) d.group, d.conv_width(), resid ? 1u : 0u};
         mtl::Dispatch dd;
         const bool hh = d.fuse_h && resid == nullptr;   // the convolution that feeds a GEMM also writes the half operand
         dd.p = P(ldf2_, hh ? "df2_conv_h" : "df2_conv", {}, hh ? "df2_conv_h" : "df2_conv");
@@ -562,45 +567,45 @@ void Window::df2_block_list(std::vector<mtl::Dispatch>& ds) {
         const std::string p = "layers." + std::to_string(l) + ".";
         const size_t base_a = d.ten.at(p + "attention_conv.base_kernel").offset, base_m = d.ten.at(p + "mlp_conv.base_kernel").offset;
         df2_rms(ds, d.h, d.xn, (p + "input_layernorm.weight").c_str(), B);
-        df2_mmn(ds, p + "attention_conv.kernel_projection.weight", d.xn, 0, N, d.dyn, 640, B);
+        df2_mmn(ds, p + "attention_conv.kernel_projection.weight", d.xn, 0, N, d.dyn, d.conv_width(), B);
         conv(d.xn, d.dyn, 0, base_a, nullptr, d.xc);
-        df2_mmn(ds, p + "self_attn.q_proj.weight", d.xc, 0, N, d.q, 4096, B);
+        df2_mmn(ds, p + "self_attn.q_proj.weight", d.xc, 0, N, d.q, d.query_width(), B);
         nb_ = true;
-        df2_mmn(ds, p + "self_attn.k_proj.weight", d.xc, 0, N, d.k, 1024, B, true);
+        df2_mmn(ds, p + "self_attn.k_proj.weight", d.xc, 0, N, d.k, d.kv_width(), B, true);
         nb_ = true;
-        df2_mmn(ds, p + "self_attn.v_proj.weight", d.xc, 0, N, d.v, 1024, B, true);
+        df2_mmn(ds, p + "self_attn.v_proj.weight", d.xc, 0, N, d.v, d.kv_width(), B, true);
         {
-            struct NrArgs { uint32_t in_stride, slot_mod, heads; float eps; uint32_t has_rope; } qa{4096, 0, 32, d.eps, 1}, ka{1024, 0, 8, d.eps, 1};
+            struct NrArgs { uint32_t in_stride, slot_mod, heads; float eps; uint32_t has_rope; } qa{d.query_width(), 0, (uint32_t) d.NH, d.eps, 1}, ka{d.kv_width(), 0, (uint32_t) d.NKV, d.eps, 1};
             mtl::Dispatch qd, kd;
             qd.p = kd.p = P(ldf2_, "df2_norm_rope", {}, "df2_norm_rope");
             qd.args = {mtl::Arg::B(d.q), mtl::Arg::B(d.pack, d.ten.at(p + "self_attn.q_norm.weight").offset), mtl::Arg::B(d.bpos), mtl::Arg::B(d.rtb),
                        mtl::Arg::B(d.qn), mtl::Arg::V(qa)};
-            qd.grid[0] = B; qd.grid[1] = 32; qd.tg[0] = 128;
+            qd.grid[0] = B; qd.grid[1] = d.NH; qd.tg[0] = 128;
             push(ds, qd);
             kd.args = {mtl::Arg::B(d.k), mtl::Arg::B(d.pack, d.ten.at(p + "self_attn.k_norm.weight").offset), mtl::Arg::B(d.bpos), mtl::Arg::B(d.rtb),
                        mtl::Arg::B(d.kblk), mtl::Arg::V(ka)};
-            kd.grid[0] = B; kd.grid[1] = 8; kd.tg[0] = 128;
+            kd.grid[0] = B; kd.grid[1] = d.NKV; kd.tg[0] = 128;
             nb_ = true;
             push(ds, kd);
         }
         {
-            struct AttnArgs { uint32_t ring, window; } aa{(uint32_t) DF2_RING, (uint32_t) d.window};
+            struct AttnArgs { uint32_t ring, window, heads, kv_heads; } aa{(uint32_t) DF2_RING, (uint32_t) d.window, (uint32_t) d.NH, (uint32_t) d.NKV};
             mtl::Dispatch ap, am;
             ap.p = P(ldf2_, "df2_attn_part", {}, "df2_attn_part");
             ap.args = {mtl::Arg::B(d.qn), mtl::Arg::B(d.kring[l]), mtl::Arg::B(d.vring[l]), mtl::Arg::B(d.kblk), mtl::Arg::B(d.v),
                        mtl::Arg::B(d.anchor, 4), mtl::Arg::B(d.part), mtl::Arg::V(aa)};
-            ap.grid[0] = 8; ap.grid[1] = DF2_MAXCH; ap.tg[0] = 64;
+            ap.grid[0] = d.NH / 4; ap.grid[1] = DF2_MAXCH; ap.tg[0] = 64;
             push(ds, ap);
             am.p = P(ldf2_, d.fuse_h ? "df2_attn_merge_h" : "df2_attn_merge", {}, d.fuse_h ? "df2_attn_merge_h" : "df2_attn_merge");
             am.args = {mtl::Arg::B(d.part), mtl::Arg::B(d.anchor, 4), mtl::Arg::B(d.ao), mtl::Arg::V(aa)};
             if (d.fuse_h) am.args.push_back(mtl::Arg::B(d.xh));
-            am.grid[0] = 8 * 32; am.tg[0] = 128;
+            am.grid[0] = B * d.NH; am.tg[0] = 128;
             push(ds, am);
         }
-        df2_mmn(ds, p + "self_attn.o_proj.weight", d.ao, 0, 4096, d.o, N, B);
-        conv(d.o, d.dyn, 320 * 4, base_a + 2 * N * 4, &d.h, d.h);
+        df2_mmn(ds, p + "self_attn.o_proj.weight", d.ao, 0, d.query_width(), d.o, N, B);
+        conv(d.o, d.dyn, (d.conv_width() / 2) * sizeof(float), base_a + 2 * N * 4, &d.h, d.h);
         df2_rms(ds, d.h, d.xn, (p + "post_attention_layernorm.weight").c_str(), B);
-        df2_mmn(ds, p + "mlp_conv.kernel_projection.weight", d.xn, 0, N, d.dyn, 640, B);
+        df2_mmn(ds, p + "mlp_conv.kernel_projection.weight", d.xn, 0, N, d.dyn, d.conv_width(), B);
         conv(d.xn, d.dyn, 0, base_m, nullptr, d.xc);
         df2_mmn(ds, p + "mlp.gate_proj.weight", d.xc, 0, N, d.gate, d.I, B);
         nb_ = true;
@@ -616,7 +621,7 @@ void Window::df2_block_list(std::vector<mtl::Dispatch>& ds) {
             push(ds, sd);
         }
         df2_mmn(ds, p + "mlp.down_proj.weight", d.sw, 0, d.I, d.mlp, N, B);
-        conv(d.mlp, d.dyn, 320 * 4, base_m + 2 * N * 4, &d.h, d.h);
+        conv(d.mlp, d.dyn, (d.conv_width() / 2) * sizeof(float), base_m + 2 * N * 4, &d.h, d.h);
     }
     df2_rms(ds, d.h, d.fn, "norm.weight", B);
     const int ND = d.ndraft;
@@ -886,7 +891,7 @@ int64_t Window::df2_restore_lineage(const std::vector<int32_t>& cur_hist, int64_
         s.hist = cur_hist; s.hi = cur_hi; s.floor = d.floor; s.log = d.rowlog; s.used = ++d.stash_tick;
         static const bool chk = std::getenv("STRATA_DF2_CHECK_REBUILD") != nullptr;
         if (chk) {   // test: a copy of the ring (all layers, K then V) to compare the rebuilt rows against
-            const size_t one = (size_t) DF2_RING * 1024 * 4;
+            const size_t one = (size_t) DF2_RING * d.kv_width() * 4;
             s.chk.resize(one * 2 * (size_t) d.L);
             for (int l = 0; l < d.L; ++l) {
                 std::memcpy(s.chk.data() + one * (size_t) (2 * l), d.kring[l].ptr, one);
@@ -957,20 +962,20 @@ int64_t Window::df2_restore_lineage(const std::vector<int32_t>& cur_hist, int64_
         b0 += nb;
     }
     if (!match.chk.empty()) {   // test: the rebuilt rows against the original update's bytes
-        const size_t one = (size_t) DF2_RING * 1024 * 4;
+        const size_t one = (size_t) DF2_RING * d.kv_width() * 4;
         int64_t bad = 0, tot = 0;
         for (int l = 0; l < d.L; ++l)
             for (int kv = 0; kv < 2; ++kv) {
                 const uint8_t* ref = match.chk.data() + one * (size_t) (2 * l + kv);
                 const uint8_t* got = (kv == 0 ? d.kring[l] : d.vring[l]).as<uint8_t>();
                 for (int64_t q = from; q < r_end; ++q) {
-                    const size_t off = (size_t) (q % DF2_RING) * 1024 * 4;
+                    const size_t off = (size_t) (q % DF2_RING) * d.kv_width() * 4;
                     ++tot;
-                    if (std::memcmp(ref + off, got + off, 1024 * 4) != 0) {
+                    if (std::memcmp(ref + off, got + off, d.kv_width() * 4) != 0) {
                         ++bad;
                         if (bad <= 3) {
                             double md = 0, mv = 0; const float* rf = (const float*) (ref + off); const float* gf = (const float*) (got + off);
-                            for (int i = 0; i < 1024; ++i) { md = std::max(md, (double) std::fabs(rf[i] - gf[i])); mv = std::max(mv, (double) std::fabs(rf[i])); }
+                            for (uint32_t i = 0; i < d.kv_width(); ++i) { md = std::max(md, (double) std::fabs(rf[i] - gf[i])); mv = std::max(mv, (double) std::fabs(rf[i])); }
                             std::fprintf(stderr, "strata metal: rebuild check: layer %d %s position %lld: max |diff| %.3g, max |orig| %.3g, first values orig %.4f %.4f rebuilt %.4f %.4f%s", l, kv ? "V" : "K", (long long) q, md, mv, rf[0], rf[1], gf[0], gf[1], "\n");
                         }
                     }

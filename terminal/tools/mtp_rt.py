@@ -72,7 +72,12 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--gguf", required=True)
     ap.add_argument("--out", required=True)
+    ap.add_argument("--shape", help="n_embd,n_ff,n_expert of another geometry (12/04 手直し: q4_lite = 2048,512,256)")
     a = ap.parse_args()
+    global H, FF, NE, BLOB
+    if a.shape:
+        H, FF, NE = (int(v) for v in a.shape.split(","))
+        BLOB = 3 * (H * FF * 18 // 64)
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     r = gguf.GGUFReader(a.gguf)
@@ -86,7 +91,7 @@ def main() -> int:
     exp_meta = out / "experts.txt"
     q2_0_id = int(gguf.GGMLQuantizationType.Q2_0)
     if gu_type == q2_0_id and d_type == q2_0_id:
-        assert gu.shape == (NE, 2 * FF, 720) and dn.shape == (NE, H, 180), (gu.shape, dn.shape)
+        assert gu.shape == (NE, 2 * FF, H // 64 * 18) and dn.shape == (NE, H, FF // 64 * 18), (gu.shape, dn.shape)
         with open(out / "experts.bin", "wb") as f:
             for e in range(NE):
                 f.write(blob_of(gu[e], dn[e]))

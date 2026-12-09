@@ -28,6 +28,7 @@
 #include "strata/core/dflash2.hpp"
 #include "strata/core/layer.hpp"
 #include "strata/core/conversation_cache.hpp"
+#include "strata/core/conversation_snapshot.hpp"
 #include "strata/core/session.hpp"
 #include "strata/kernels/ngram.hpp"
 #include "strata/kernels/rope.hpp"
@@ -46,6 +47,8 @@ namespace strata::gpu { void* host_view(const void* device_pointer); }
 #include <cctype>
 #include <cerrno>
 #include <filesystem>
+#include <fstream>
+#include <random>
 #include <functional>
 #include <future>
 #include <signal.h>
@@ -359,6 +362,48 @@ private:
     void xprep(std::vector<mtl::Dispatch>& ds, const mtl::Buffer& x, const Act& out, int n);
     void gr_read(std::vector<mtl::Dispatch>& ds, const std::string& pre, bool apply, const Act& out, bool final_, int ntok);
     void layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0);
+    // ---- the Looped Qwen3.8-Flash-Next adapter (loop.inc; STRATA_LOOP_ADAPTER)
+    struct LpT { mtl::Buffer B; int out = 0, rank = 0, r0 = 0; };
+    struct LpG { mtl::Buffer A; int n_in = 0, rt = 0; std::vector<int> tg; };
+    struct LpL { bool on = false; LpG gA, gO, gF, gD; LpT t[13]; };
+    struct LpOut { int tgt; const mtl::Buffer* y; size_t off; size_t stride; };
+    bool lp_on_ = false, lp_noapply_ = false;
+public:
+    bool looped() const { return lp_on_; }
+private:
+    int lp_cs_ = 16, lp_ce_ = 32, lp_ncoda_ = 8, lp_T_ = 2, lp_erank_ = 128, lp_mrank_ = 128, lp_pass_ = 0, lp_lib_ = -1,
+        lp_ngdn_x_ = 0, lp_nq_x_ = 0;
+    std::vector<LpL> lp_core_, lp_coda_;
+    mtl::Buffer lp_ns_w_, lp_na_w_, lp_ea_, lp_eb_, lp_gs_, lp_gm_;
+    mtl::Buffer lp_mn_, lp_ma_, lp_mb_, lp_mg_, lp_mdk_;   // the mixers, all the steps concatenated
+    mtl::Buffer lp_rsb_, lp_tmpM_, lp_D_;                   // the decode window's precomputed mixers (lp_mix_pre)
+    bool lp_drm_ = false;                                  // Open-Channel v4 delta_rms_match (Looped-Qwen4-35B-A3B): tanh gates, deltas RMS-matched
+    std::vector<char> lp_mhas_;                            // a core step has a mixer (v4: only the QSA boundaries; absent = identity, skipped)
+    mtl::Buffer lp_De_, lp_ratio_, lpp_De_, lpp_ratio_;    // delta_rms_match scratch: the materialized delta, the per-(token, stream) ratio
+    void lp_dvrr(std::vector<mtl::Dispatch>& ds, int ntok, const mtl::Buffer& tmp, const mtl::Buffer& B, size_t b_off, int rank,
+                 const mtl::Buffer& ref);
+    int lp_dec_mask_ = 5, lp_dec_on_ = 5;                  // STRATA_LOOP_DECODE (loop.inc): the decode dispatches in use (lp_a8 off: +3.7%)
+    bool lp_ab_clear_ = false;
+    mtl::Buffer lp_anchor_, lp_mprev_, lp_cat_, lp_rms_, lp_u_, lp_tmpE_, lp_dummy_, lp_tmp_[4];
+    // the prompt chain's scratch (chunks of C rows), swapped in for a chunk (lp_swap_scratch)
+    mtl::Buffer lpp_anchor_, lpp_mprev_, lpp_cat_, lpp_rms_, lpp_u_, lpp_tmpE_, lpp_dummy_, lpp_tmp_[4];
+    void lp_swap_scratch();
+    void lp_pc_alloc(size_t rows, const std::function<mtl::Buffer(size_t)>& alloc);
+    bool lp_load(std::string& err);
+    bool lp_selftest(std::string& err);
+    void lp_group(std::vector<mtl::Dispatch>& ds, const LpL& L, const LpG& g, int gk, const Act& x, int ntok,
+                  std::initializer_list<LpOut> outs, bool half_x = false, bool beside = false);
+    const LpL* lp_layer(int l) const;
+    int lp_gi(int l) const;
+    int lp_qi(int l) const;
+    void lp_materialize(std::vector<mtl::Dispatch>& ds, int ntok);
+    void lp_copy(std::vector<mtl::Dispatch>& ds, const mtl::Buffer& src, const mtl::Buffer& dst, int ntok);
+    void lp_gn(std::vector<mtl::Dispatch>& ds, const mtl::Buffer& x, const mtl::Buffer& w, const mtl::Buffer& y, uint32_t y_stride,
+               uint32_t y_off, const mtl::Buffer* rms, int ntok, size_t w_off = 0);
+    void lp_entry(std::vector<mtl::Dispatch>& ds, int ntok, const mtl::Buffer& R, bool mixers = false);
+    void lp_mix(std::vector<mtl::Dispatch>& ds, int i, int ntok, const mtl::Buffer& R);
+    void lp_apply(std::vector<mtl::Dispatch>& ds, int ntok, bool apply, const mtl::Buffer* copy_to, int mix_step);
+    void lp_layers(std::vector<mtl::Dispatch>& ds, int ntok, int64_t pos0, std::vector<size_t>& lstart);
     void ple_cpu(int T);
     // the MTP layer: the input branches + attention HC read + K/V append for `n` rows (srcR rows, host tokens) at
     // cells cell0..; with `full` (n == 1) the rest of the layer too and the draft head into mlm_/tokout_.  The
@@ -521,6 +566,16 @@ private:
         std::vector<std::pair<int, int>> qsa;   // (dispatch, kind): 0 QsaArgs n_tok = T, 1 the merge (MAXT), 2 the scores
     };
     std::map<int, Cached> wcache_;
+    void lp_ab_hook(Cached& c, int key, int Tn, bool head);   // STRATA_LOOP_AB (loop.inc)
+public:
+    void lp_extend_session(const strata::core::ModelGeometry& g, strata::core::SessionState& ss);
+    bool lp_loaded() const { return lp_loaded_; }
+    bool lp_set_active(bool on);
+    void lp_extra_layers(int64_t& gdn, int64_t& qsa) const { gdn = lp_sess_ext_ ? lp_ngdn_x_ : 0; qsa = lp_sess_ext_ ? lp_nq_x_ : 0; }
+private:
+    bool lp_sess_ext_ = false, lp_loaded_ = false;
+    std::vector<int32_t> lp_bpos_;
+    void lp_flip_count(int Tn, double gpu_ms);                 // STRATA_LOOP_FLIP (loop.inc)
     bool f16_enc_ = false;   // STRATA_METAL_F16: a decode window is being encoded (the MTP layer stays fp32)
     std::vector<std::pair<int, int>>* rec_ = nullptr;
     // ---- SSD streaming (stream.h): the dense weights in W_, the routed experts in the arena
@@ -740,7 +795,7 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
     if (stream_) {
         // the model does not fit: the dense weights are read into memory below, the experts stream from the SSD
         st_ = std::make_unique<ExpertStream>();
-        if (!st_->open(f_, err)) return false;
+        if (!st_->open(f_, G_NL, err)) return false;
     } else {
         // a Gyro file holds the PLE table (54 GB of the 92) in the same GGUF: the host code reads it with direct I/O,
         // no kernel touches it, so it is neither wrapped nor read ahead (it would take its 54 GB of file pages and
@@ -796,6 +851,7 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
         lsmp_ = cc(lib_sample());
         lple_ = cc(lib_ple(engine_msl_dir()));
     }
+    if (!lp_load(err)) return false;
 
     const int MAXC = (int) std::max<int64_t>(4096, (max_cells + 64) / 4 * 4 + 64), MB = MAXC / 4 + 2;
     max_cells_ = MAXC;
@@ -812,8 +868,9 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
     api_ = A(4 * MAXT * 120); tokout_ = A(4 * MAXT); emb_ = A(4 * MAXT * N); pkey_ = A(4 * MAXT * G_HCD);
     pval_ = A(4 * MAXT * N);
     // the GDN layers' window inputs, kept per layer so commit() can fold the accepted prefix into the state
-    qkvL_ = A(4 * (size_t) G_NGDN * MAXT * G_CONV); alL_ = A(4 * (size_t) G_NGDN * MAXT * G_HV); beL_ = A(4 * (size_t) G_NGDN * MAXT * G_HV);
-    zL_ = A(4 * (size_t) G_NGDN * MAXT * G_ZV); ydump_ = A(4 * MAXT * G_ZV);
+    const size_t NGX = (size_t) G_NGDN + (size_t) lp_ngdn_x_;   // (+ the looped adapter's extra pass)
+    qkvL_ = A(4 * NGX * MAXT * G_CONV); alL_ = A(4 * NGX * MAXT * G_HV); beL_ = A(4 * NGX * MAXT * G_HV);
+    zL_ = A(4 * NGX * MAXT * G_ZV); ydump_ = A(4 * MAXT * G_ZV);
     keyn_ = A(4 * MAXT * G_HCD); qn_ = A(4 * MAXT * G_HCD); gated_ = A(4 * MAXT * G_HCD); normW_ = A(4 * MAXT * G_HCD);
     mrope_ = A(12 * (size_t) (MAXC + 16));
     bigs_ok_ = g_slot_cap > 0;
@@ -919,7 +976,26 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
             pooled_.push_back(SV(pooledBig_, 4 * (size_t) MB * G_ID, st_pooled_));
         }
     }
+    // the looped adapter's extra core pass: its own states after the stock ones, appended to the session (lp_extend_session)
+    // and bound with them below, so the conversation checkpoints, parked images and their checks carry them
+    for (int l = lp_cs_; lp_on_ && l < lp_ce_; ++l) {
+        if (l % G_QI != G_QI - 1) {
+            gst_.push_back(SV(gstBig_, GST_B, st_gst_));
+            ghist_[0].push_back(SV(hbBig_, HIST_B, st_hist_, 2, 0));
+            ghist_[1].push_back(SV(hbBig_, HIST_B, st_hist_, 2, 1));
+        } else {
+            kq_.push_back(SV(kqBig_, (size_t) MAXC * G_QKV * G_QD, st_kq_));
+            vq_.push_back(SV(vqBig_, (size_t) MAXC * G_QKV * G_QD, st_kq_));
+            ksc_.push_back(SV(kscBig_, 2 * (size_t) MAXC * G_QKV * 4, st_sc_));
+            vsc_.push_back(SV(vscBig_, 2 * (size_t) MAXC * G_QKV * 4, st_sc_));
+            tail_.push_back(SV(tailBig_, TAIL_B, st_tail_));
+            dead_.push_back(SV(deadBig_, DEAD_B, st_dead_));
+            pooled_.push_back(SV(pooledBig_, 4 * (size_t) MB * G_ID, st_pooled_));
+        }
+    }
+    if (lp_on_) lp_extend_session(g, ss);
     bind_session(ss);
+    if (lp_on_ && std::getenv("STRATA_LOOP_SELFTEST") && !lp_selftest(err)) return false;
     // ---- the HC read in Q8_0 (the owner's default on Metal, as STRATA_HC_Q8 on gfx12): the BF16 down / up / inject
     // matrices quantized once at load (ggml's q8_0 rule, ref_quant), read by gr_down_q8 / gr_up_q8
     {
@@ -1153,9 +1229,11 @@ void Window::had_rows_ind(std::vector<mtl::Dispatch>& ds, int lib, const std::st
 void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0) {
     const std::string b = "blk." + std::to_string(l) + ".";
     // ---- the mixer: layer 1's read after the PLE is not applied again (its pending write was applied before it)
-    gr_read(ds, b + "hc_attn", l > 0 && !(l == 1 && ple_on_), XA_, false, ntok);
+    const LpL* lpl = lp_layer(l);
+    gr_read(ds, b + "hc_attn", l > 0 && !(l == 1 && ple_on_) && !lp_noapply_, XA_, false, ntok);
+    lp_noapply_ = false;
     if (l % G_QI != G_QI - 1) {
-        const int gi = l - l / G_QI;
+        const int gi = lp_gi(l);
         // a one-token window commits in the step; a longer one leaves the state and commit() folds the kept prefix
         // from the inputs kept per layer (qkvL_ ...)
         const bool self_commit = ntok == 1;
@@ -1168,6 +1246,8 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
         gemv(ds, T(b + "ssm_alpha.weight"), XA_, alL_, G_HV, ntok, o_ab);
         nb_ = true;
         gemv(ds, T(b + "ssm_beta.weight"), XA_, beL_, G_HV, ntok, o_ab);
+        if (lpl) lp_group(ds, *lpl, lpl->gA, 0, XA_, ntok, {{0, &qkvL_, o_qkv, (size_t) G_CONV}, {1, &zL_, o_z, (size_t) G_ZV},
+                                                             {2, &alL_, o_ab, (size_t) G_HV}, {3, &beL_, o_ab, (size_t) G_HV}}, false, true);
         GdnArgs a{G_HK, G_HV, G_CONV, cm, eps_, fuse_ ? (uint32_t) (MAXT * G_ZV) : 0u};
         mtl::Dispatch d;
         d.p = P(lgdn_, "gdn_step", x16c(mtl::Constants().i(2, ntok)), x16k("gdn_step#" + std::to_string(ntok)));
@@ -1200,9 +1280,10 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
         (void) self_commit;   // the history ping-pong turns after the window (run) or at commit
         if (!fuse_) xprep(ds, yg_, XY_, G_ZV);
         gemv(ds, T(b + "ssm_out.weight"), XY_, bo_, N, ntok);
+        if (lpl) lp_group(ds, *lpl, lpl->gO, 1, XY_, ntok, {{4, &bo_, 0, (size_t) N}}, false, true);
         }
     } else {
-        const int qi = l / G_QI;
+        const int qi = lp_qi(l);
         gemv(ds, T(b + "attn_q.weight"), XA_, qfull_, G_QFULL, ntok);
         nb_ = true;
         gemv(ds, T(b + "attn_k.weight"), XA_, kcur_, G_KV, ntok);
@@ -1212,6 +1293,8 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
         gemv(ds, T(b + "indexer.q_proj.weight"), XA_, iqr_, G_IQR, ntok);
         nb_ = true;
         gemv(ds, T(b + "indexer.k_proj.weight"), XA_, ikr_, G_ID, ntok);
+        if (lpl) lp_group(ds, *lpl, lpl->gA, 0, XA_, ntok, {{5, &qfull_, 0, (size_t) G_QFULL}, {6, &kcur_, 0, (size_t) G_KV},
+                                                             {7, &vcur_, 0, (size_t) G_KV}}, false, true);
         QsaArgs a{(uint32_t) pos0, 0, (uint32_t) max_cells_, (uint32_t) ntok, eps_};
         mtl::Dispatch d;
         const bool rw = rows_;   // (batch slots: pos0 is the highest row's cell, the rows have their own in rinfo_)
@@ -1286,6 +1369,7 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
         push(ds, m);
         if (rec_) rec_->push_back({(int) ds.size() - 1, 1});
         gemv(ds, T(b + "attn_output.weight"), XQ_, bo_, N, ntok);
+        if (lpl) lp_group(ds, *lpl, lpl->gO, 1, XQ_, ntok, {{8, &bo_, 0, (size_t) N}}, false, true);
     }
     // ---- the MoE
     gr_read(ds, b + "hc_ffn", true, XF_, false, ntok);
@@ -1308,6 +1392,8 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
     gemv(ds, T(b + "ffn_up_shexp.weight"), XF_, ush_, NFF, ntok);
     nb_ = true;
     gemv(ds, T(b + "ffn_gate_inp_shexp.weight"), XF_, sg_, 1, ntok);
+    if (lpl) lp_group(ds, *lpl, lpl->gF, 2, XF_, ntok, {{9, &logits_, 0, (size_t) 512}, {10, &gsh_, 0, (size_t) NFF},
+                                                         {11, &ush_, 0, (size_t) NFF}}, false, true);
     {
         MoeArgs a{};
         const gguf::Tensor &tg_ = T(b + "ffn_gate_exps.weight"), &tu = T(b + "ffn_up_exps.weight"),
@@ -1399,6 +1485,7 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
         push(ds, g);
         nb_ = true;
         gemv(ds, T(b + "ffn_down_shexp.weight"), XH_, ysh_, N, ntok);
+        if (lpl) lp_group(ds, *lpl, lpl->gD, 3, XH_, ntok, {{12, &ysh_, 0, (size_t) N}}, false, true);
         if (hd) had_rows(ds, lib_, "d:", h_, 0, h_, 0, ntok * TOPK, NFF, hsh_.handle ? &hsh_ : nullptr, false);   // H h, in place
         mtl::Dispatch dd;
         dd.p = m16 ? P(lib_, dnn, {}, dnn) : P(lib_, dnn, ac, dnn + ak);
@@ -1421,7 +1508,7 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
         d.tg[0] = 256;
         push(ds, d);
     }
-    if (taps_on_ && tap_slot_[l] >= 0) tap_dispatch(ds, l, R_, bo_, inj_[cur_inj_], tap_dec_, ntok);   // DFlash2: the layers completed output (dflash2.inc)
+    if (taps_on_ && lp_pass_ == 0 && tap_slot_[l] >= 0) tap_dispatch(ds, l, R_, bo_, inj_[cur_inj_], tap_dec_, ntok);   // DFlash2: the layers completed output (dflash2.inc)
 }
 
 namespace {
@@ -1488,7 +1575,8 @@ void Window::ple_cpu(int Tn) {
 
 bool Window::run(int Tn, const int32_t* tokens, int64_t pos0, bool head, int32_t* out, std::string& err) {
     mtp_src_ = nullptr;
-    if (Tn < 1 || Tn > MAXT || (head && Tn > max_t_)) { err = "metal window: window size out of range"; return false; }
+    static const bool wlp_on = std::getenv("STRATA_WLOGPOS") != nullptr;   // (scoring: prompt windows with the head, lm_ holds MAXT rows)
+    if (Tn < 1 || Tn > MAXT || (head && Tn > max_t_ && !wlp_on)) { err = "metal window: window size out of range"; return false; }
     if (pos0 + Tn + 1 >= max_cells_) { err = "metal window: the window runs past the context"; return false; }
     const double t0 = now_ms();
     // ---- the embeddings (CPU dequant of the token rows straight into the shared buffer), broadcast to the streams
@@ -1553,8 +1641,12 @@ bool Window::run(int Tn, const int32_t* tokens, int64_t pos0, bool head, int32_t
             static const int st_at = std::getenv("STRATA_METAL_STEPPROF_AT") ? std::atoi(std::getenv("STRATA_METAL_STEPPROF_AT")) : 20;
             if (st == Tn && head && ++seen2 == st_at && !stream_) stepprof(c.ds, Tn);
         }
+        if (lp_on_) lp_ab_hook(c, key, Tn, head);   // STRATA_LOOP_AB (loop.inc)
+        if (lp_on_ && head && !rows_) lp_flip_count(Tn, last_gpu_ms_);   // STRATA_LOOP_FLIP (loop.inc)
+
         tp_rg_ = now_ms() - r0;
         last_n_disp_ = (int) c.ds.size();
+        if (lp_ab_clear_) { wcache_.clear(); lp_ab_clear_ = false; }
         return rows_ ? finish_rows(Tn, tokens, out, t0) : finish(Tn, tokens, pos0, head, out, t0);
     }
     if (stream_ && !st_->ready() && !stream_arena(err)) return false;
@@ -1611,7 +1703,7 @@ bool Window::run(int Tn, const int32_t* tokens, int64_t pos0, bool head, int32_t
         g4.grid[0] = HC * N / 256; g4.grid[1] = Tn; g4.tg[0] = 256;
         push(ds, g4);
     }
-    for (int l = 1; l < G_NL; ++l) layer(ds, l, Tn, pos0);
+    { std::vector<size_t> lstart((size_t) G_NL); lp_layers(ds, Tn, pos0, lstart); }   // (the looped adapter: loop.inc)
     // ---- the final mixer and the head
     gr_read(ds, "output_hc", true, XA_, true, Tn);
     if (head) gemv(ds, T("output.weight"), XA_, lm_, (size_t) n_vocab_, Tn);
@@ -1939,6 +2031,7 @@ void Window::stepprof(const std::vector<mtl::Dispatch>& ds, int Tn) {
         else if (c.rfind("argmax", 0) == 0) part = "lm head (argmax)";
         else if (c.rfind("swiglu_prep", 0) == 0) part = "shared";
         else if (c.rfind("xprep", 0) == 0) part = "xprep";
+        else if (c.rfind("lp_", 0) == 0) part = "loop " + c;   // the looped adapter (loop.inc)
         else if (c.rfind("gemv", 0) == 0 && t0) {
             wb = tsize(0);
             if (tn == "attn_qkv.weight" || tn == "attn_gate.weight" || tn == "ssm_alpha.weight" || tn == "ssm_beta.weight" || tn == "ssm_out.weight") part = "gdn dense";
@@ -2125,9 +2218,12 @@ bool Window::finish(int Tn, const int32_t* tokens, int64_t pos0, bool head, int3
 
 void Window::fold(std::vector<mtl::Dispatch>& ds, int n_keep, int hp) {
     const size_t off = 0;
-    for (int l = 0; l < G_NL; ++l) {
+    // the stock layers, then (looped adapter) the extra pass's GDN layers on their own states
+    const int nfold = G_NL + (lp_on_ ? lp_ce_ - lp_cs_ : 0);
+    for (int v = 0; v < nfold; ++v) {
+        const int l = v < G_NL ? v : lp_cs_ + (v - G_NL);
         if (l % G_QI == G_QI - 1) continue;
-        const int gi = l - l / G_QI;
+        const int gi = v < G_NL ? l - l / G_QI : G_NGDN + ((l - lp_cs_) - (l - lp_cs_) / G_QI);
         const std::string b = "blk." + std::to_string(l) + ".";
         const size_t o_qkv = ((size_t) gi * MAXT + off) * G_CONV * 4, o_ab = ((size_t) gi * MAXT + off) * G_HV * 4,
                      o_z = ((size_t) gi * MAXT + off) * G_ZV * 4;
@@ -2352,7 +2448,10 @@ void Window::bind_draft(strata::core::QsaState& st) {
 }
 
 bool Window::checkpoint_save(strata::core::ConversationCheckpoint& c, std::string& err) {
-    (void) err;
+    // (the looped adapter: gst_ / ghist_ / tail_ / dead_ hold the extra pass's states after the stock ones, so the image
+    // carries them too; the session owns them as well (lp_extend_session), so the shared contract's sizes - the parking
+    // and session-file checks - count them.  The extra pass's K/V is positional like the stock K/V and is written with
+    // it, and parked with it: its QsaStates are the session's last ones.)
     if (pend_fold_ > 0) {   // the last commit's fold first: the checkpoint is the state after it
         std::vector<mtl::Dispatch> ds;
         nb_ = false;
@@ -3031,7 +3130,7 @@ bool Window::prompt_gemm_on(int64_t n) const {
         const char* e = std::getenv("STRATA_METAL_PROMPT_GEMM_MIN");
         return e ? (int64_t) std::atoll(e) : (int64_t) 64;
     }();
-    return on && n >= mn && pg_ != nullptr;
+    return on && n >= mn && pg_ != nullptr && !lp_on_;   // (the looped adapter: prompts through the decode window)
 }
 
 bool Window::prompt_gemm_init(std::string& err) {
@@ -3647,19 +3746,69 @@ bool window_sample_slot_row(void* w, int row, const strata::kernels::SamplerPara
 void window_set_sampling(void* w, const strata::kernels::SamplerParams* sp, const int32_t* hist, int hist_len) {
     ((Window*) w)->set_sampling(sp, hist, hist_len);
 }
+void wlogpos_write(Window* win, int T, const int32_t* tokens, int64_t pos0);
+// STRATA_WLAST=<path> (12/02 local, the looped prompt chain's check): the first head row after every prompt, its 64 most likely
+// tokens as "id:logprob" on one line (the prompt paths compared on the next token's distribution)
+static bool g_wlast_armed = false;
+static void wlast_write(Window* win) {
+    static std::FILE* f = [] { const char* p = std::getenv("STRATA_WLAST"); return p ? std::fopen(p, "ab") : nullptr; }();
+    if (!f || !g_wlast_armed) return;
+    g_wlast_armed = false;
+    const float* row = win->logits_row(0);
+    if (!row) return;
+    const int64_t nv = win->vocab();
+    double mx = row[0];
+    for (int64_t v = 1; v < nv; ++v) mx = std::max(mx, (double) row[v]);
+    double sum = 0;
+    for (int64_t v = 0; v < nv; ++v) sum += std::exp((double) row[v] - mx);
+    const double lz = mx + std::log(sum);
+    std::vector<int32_t> ids((size_t) nv);
+    for (int64_t v = 0; v < nv; ++v) ids[(size_t) v] = (int32_t) v;
+    std::partial_sort(ids.begin(), ids.begin() + 64, ids.end(), [&](int32_t a, int32_t b) { return row[a] > row[b]; });
+    for (int i = 0; i < 64; ++i) std::fprintf(f, "%s%d:%.6f", i ? " " : "", ids[(size_t) i], (double) row[ids[(size_t) i]] - lz);
+    std::fprintf(f, "\n");
+    std::fflush(f);
+}
 bool window_run(void* w, int T, const int32_t* tokens, int64_t pos0, bool head, int32_t* out, std::string& err) {
     // STRATA_LOGPOS (the quant yardstick, the KL harness): every window's head logits are read, also the prompt's
     // windows that sample nothing (head_sampling off)
     static const bool logpos = std::getenv("STRATA_LOGPOS") != nullptr;
+    // STRATA_WLOGPOS=<path> (12/02 local, the looped adapter's check): every window's rows scored against the window's own next
+    // token (row t -> tokens[t + 1]; a window's last row is not scored): "pos<TAB>target<TAB>logprob" lines
+    static const bool wlp = std::getenv("STRATA_WLOGPOS") != nullptr;
     Window* win = (Window*) w;
-    if (!win->run(T, tokens, pos0, head || logpos, out, err)) return false;
+    if (!win->run(T, tokens, pos0, head || logpos || wlp, out, err)) return false;
+    if (wlp) wlogpos_write(win, T, tokens, pos0);
+    if (head) wlast_write(win);
     return !head || win->sample_rows(T, out, err);   // a sampled / penalised / biased request: the head rows' tokens by the sampler chain (nothing to do for greedy)
+}
+void wlogpos_write(Window* win, int T, const int32_t* tokens, int64_t pos0) {
+    static std::FILE* wlp = [] { const char* p = std::getenv("STRATA_WLOGPOS"); return p ? std::fopen(p, "ab") : nullptr; }();
+    if (wlp) {
+        const int64_t nv = win->vocab();
+        for (int t = 0; t + 1 < T; ++t) {
+            const float* row = win->logits_row(t);
+            if (!row) break;
+            double mx = row[0];
+            for (int64_t v = 1; v < nv; ++v) mx = std::max(mx, (double) row[v]);
+            double sum = 0;
+            for (int64_t v = 0; v < nv; ++v) sum += std::exp((double) row[v] - mx);
+            std::fprintf(wlp, "%lld\t%d\t%.9f\n", (long long) (pos0 + t), (int) tokens[t + 1], (double) row[tokens[t + 1]] - mx - std::log(sum));
+        }
+        std::fflush(wlp);
+    }
 }
 void window_reset(const strata::core::SessionState* ss) {
     if (g_the_window == nullptr || !g_the_window->ready()) return;
     g_the_window->activate(g_the_window->set_of(ss));
     g_the_window->reset();
     g_the_window->activate(0);
+}
+bool window_loop_loaded() { return g_the_window != nullptr && g_the_window->lp_loaded(); }
+bool window_loop_set(bool on) { return g_the_window != nullptr && g_the_window->lp_set_active(on); }
+void window_extra_layers(int64_t& gdn, int64_t& qsa) {   // (conversation_state.cpp: the looped adapter's extra pass)
+    gdn = qsa = 0;
+    if (g_the_window != nullptr) g_the_window->lp_extra_layers(gdn, qsa);
 }
 bool window_checkpoint_save(strata::core::ConversationCheckpoint& c, const strata::core::SessionState* ss, std::string& err) {
     if (g_the_window == nullptr || !g_the_window->ready()) { err = "metal window: not up"; return false; }
@@ -3743,9 +3892,12 @@ bool prompt_run(const int64_t* tokens, int64_t n, int64_t pos0, const float* con
 bool prompt_run_rows(const int64_t* tokens, int64_t n, int64_t pos0,
                      const std::function<bool(const float*, int64_t, int64_t, std::string&)>& on_chunk, std::string& err) {
     if (g_window == nullptr) { err = "metal prompt: the decode window is not up yet"; return false; }
+    g_wlast_armed = true;
     static const bool windows = std::getenv("STRATA_METAL_PROMPT") && std::string(std::getenv("STRATA_METAL_PROMPT")) == "window";
     static const int64_t min_rows = std::getenv("STRATA_METAL_PROMPT_MIN") ? std::atoll(std::getenv("STRATA_METAL_PROMPT_MIN")) : 32;
-    if (!windows && !g_window->streaming() && n >= min_rows) return g_window->prompt(tokens, n, pos0, on_chunk, err);
+    // (the looped adapter: STRATA_LOOP_PROMPT=window keeps its prompts in the 8-row windows)
+    static const bool lp_win = std::getenv("STRATA_LOOP_PROMPT") && std::string(std::getenv("STRATA_LOOP_PROMPT")) == "window";
+    if (!windows && !g_window->streaming() && n >= min_rows && !(lp_win && g_window->looped())) return g_window->prompt(tokens, n, pos0, on_chunk, err);
     if (!windows && g_window->streaming()) {
         const char* e = std::getenv("STRATA_METAL_PROMPT_GEMM");
         const char* em = std::getenv("STRATA_METAL_PROMPT_GEMM_MIN");
@@ -3769,7 +3921,10 @@ bool prompt_run_rows(const int64_t* tokens, int64_t n, int64_t pos0,
     for (int64_t c = 0; c < n; c += MAXT) {
         const int k = (int) std::min<int64_t>(MAXT, n - c);
         for (int i = 0; i < k; ++i) tk[i] = (int32_t) tokens[c + i];
-        if (!g_window->run(k, tk, pos0 + c, false, out, err) || !g_window->commit(k, err)) return false;
+        static const bool wlp = std::getenv("STRATA_WLOGPOS") != nullptr;
+        if (!g_window->run(k, tk, pos0 + c, wlp, out, err)) return false;
+        if (wlp) wlogpos_write(g_window, k, tk, pos0 + c);
+        if (!g_window->commit(k, err)) return false;
         if (!g_window->tap_deliver_dec(k, pos0 + c, err)) return false;   // DFlash2
         if (on_chunk && !on_chunk(nullptr, k, pos0 + c, err)) return false;
     }
@@ -3789,6 +3944,7 @@ bool mtp_draft(int T, const int32_t* tokens, int64_t p, int a, int max_steps, in
 }
 
 #include "prompt_chain.inc"
+#include "loop.inc"
 #include "dflash2.inc"
 
 }  // namespace strata::metal_engine
