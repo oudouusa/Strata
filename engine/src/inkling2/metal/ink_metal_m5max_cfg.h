@@ -58,7 +58,8 @@ struct M5MaxCfg {
     }
 
     static bool hardware_matches(const std::string& name, bool apple10, bool metal4, int cores, uint64_t phys_bytes) {
-        if (name.find("Apple M5 Max") == std::string::npos) return false;
+        // 11/28 手直し: M5 Ultra（M5 Max 2 つをつないだ物、同じ Apple10・Metal 4）も通す
+        if (name.find("Apple M5 Max") == std::string::npos && name.find("Apple M5 Ultra") == std::string::npos) return false;
         if (!apple10 || !metal4) return false;
         if (cores > 0 && cores < 32) return false;
         if (phys_bytes < (64ull << 30)) return false;
@@ -79,7 +80,7 @@ struct M5MaxCfg {
         if (!hardware_matches(name, apple10, metal4, cores, phys_bytes)) {
             c.refused = true;
             std::fprintf(stderr,
-                         "[ink_metal] STRATA_INK_M5MAX=1 refused: device '%s' (apple10=%d, metal4=%d, cores=%d, mem=%.0f GiB) is not Apple M5 Max (>=64 GiB); running baseline path\n",
+                         "[ink_metal] STRATA_INK_M5MAX=1 refused: device '%s' (apple10=%d, metal4=%d, cores=%d, mem=%.0f GiB) is not Apple M5 Max / M5 Ultra (>=64 GiB); running baseline path\n",
                          name.c_str(), (int)apple10, (int)metal4, cores, phys_bytes / (1024.0 * 1024.0 * 1024.0));
             return c;
         }
