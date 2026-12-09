@@ -145,6 +145,7 @@ bool Window::pc_setup(int C) {
     b.pemb = F32(MT * N); b.pembh = F16(MT * N); b.pkey = F32(MT * G_HCD); b.pval = F32(MT * N); b.keyn = F32(MT * G_HCD);
     b.qn = F32(MT * G_HCD); b.gated = F32(MT * G_HCD); b.normW = F32(MT * G_HCD);
     if (had_on_) b.mixr = F32(MT * N);
+    if (lp_loaded_) lp_pc_alloc(MT, [&](size_t bytes) { return alloc(bytes); });   // the looped adapter's rows (loop.inc); 12/06 lp_loaded_: a no-thinking request that grows the chunk freed them (use-after-free)
     b.Wpk = F16((size_t) G_HCD * N); b.Wpv = F16((size_t) N * N);
     // b.meta's gate/up and down grids are mm_scan's to write, one layer's worth per layer, from the plan (pc_chunk):
     // the v2 tile is the layer's quant type's, so one grid for the whole chunk cannot be right (src/moe_tiles.h)
@@ -262,8 +263,12 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
     if (ple_on_) std::memcpy(b.pemb.as<float>(), cur.ple.data(), (size_t) nT * N * 4);
     b.host_ms += now_ms() - th0;
     std::vector<mtl::Dispatch> ds;
-    ds.reserve(2400);
+    ds.reserve(lp_on_ ? 4800 : 2400);
     nb_ = false;
+    struct LpSwap { Window* w; bool on; ~LpSwap() { if (on) w->lp_swap_scratch(); } } lp_swap{this, lp_on_};
+    if (lp_on_) lp_swap_scratch();
+    // the LoRA hooks' f32 inputs (Arg::B keeps a pointer: these live until the chunk has run)
+    const Act lx_mixed{b.mixed, (int) N}, lx_yg{b.yg, (int) G_ZV}, lx_xq{b.XQ, (int) G_QOUT}, lx_hh{b.hh, (int) NFF};
     if (pend_fold_ > 0) {   // the last window's commit, first
         fold(ds, pend_fold_, 1 - hp_);
         pend_fold_ = 0;
@@ -318,10 +323,12 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
         cur_inj = 1 - cur_inj;
     };
     const int hp = hp_;
-    int gi = 0, qi = 0;
-    for (int l = 0; l < G_NL; ++l) {
+    auto pc_layer = [&](int l) {
         const std::string bl = "blk." + std::to_string(l) + ".";
-        hc_read(bl + "hc_attn", l > 0 && !(l == 1 && ple_on_));
+        const LpL* lpl = lp_layer(l);   // the looped adapter's LoRAs at this layer (core steps of the extra pass, coda)
+        const int gi = lp_gi(l), qi = lp_qi(l);   // (the extra pass: its own GDN / QSA states)
+        hc_read(bl + "hc_attn", l > 0 && !(l == 1 && ple_on_) && !lp_noapply_);
+        lp_noapply_ = false;
         if (l % G_QI != G_QI - 1) {
             dq(T(bl + "ssm_out.weight"), b.Wout);
             PcGdnPArgs ga{(uint32_t) nT, G_HK, G_HV, G_CONV, eps_, 0};
@@ -331,6 +338,9 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
                 dq(T(bl + "ssm_alpha.weight"), b.Wcat, (size_t) 2 * (G_CONV + G_ZV) * N);
                 dq(T(bl + "ssm_beta.weight"), b.Wcat, (size_t) 2 * (G_CONV + G_ZV + G_HV) * N);
                 gemm(b.mixh, b.Wcat, b.yf, nT, G_GDNF, N);
+                if (lpl) lp_group(ds, *lpl, lpl->gA, 0, lx_mixed, nT, {{0, &b.yf, 0, (size_t) G_GDNF}, {1, &b.yf, (size_t) 4 * G_CONV, (size_t) G_GDNF},
+                                                                      {2, &b.yf, (size_t) 4 * (G_CONV + G_ZV), (size_t) G_GDNF},
+                                                                      {3, &b.yf, (size_t) 4 * (G_CONV + G_ZV + G_HV), (size_t) G_GDNF}});
                 D(P_(b.lgdn, "gdn_pre", mtl::Constants().i(7, G_GDNF), "gdn_pre_f"),
                   {mtl::Arg::B(b.yf), mtl::Arg::B(ghist_[hp][(size_t) gi]), mtl::Arg::B(W_, T(bl + "ssm_conv1d.weight").offset),
                    mtl::Arg::B(b.yf, (size_t) 4 * (G_CONV + G_ZV)), mtl::Arg::B(b.yf, (size_t) 4 * (G_CONV + G_ZV + G_HV)),
@@ -347,6 +357,8 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
                 gemm(b.mixh, b.Wz, b.z, nT, G_ZV, N);
                 gemm(b.mixh, b.Wal, b.al, nT, G_HV, N);
                 gemm(b.mixh, b.Wbe, b.be, nT, G_HV, N);
+                if (lpl) lp_group(ds, *lpl, lpl->gA, 0, lx_mixed, nT, {{0, &b.qkv, 0, (size_t) G_CONV}, {1, &b.z, 0, (size_t) G_ZV},
+                                                                      {2, &b.al, 0, (size_t) G_HV}, {3, &b.be, 0, (size_t) G_HV}});
                 D(P_(b.lgdn, "gdn_pre"),
                   {mtl::Arg::B(b.qkv), mtl::Arg::B(ghist_[hp][(size_t) gi]), mtl::Arg::B(W_, T(bl + "ssm_conv1d.weight").offset),
                    mtl::Arg::B(b.al), mtl::Arg::B(b.be), mtl::Arg::B(W_, T(bl + "ssm_dt.bias").offset),
@@ -368,7 +380,7 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
                                           mtl::Arg::B(b.ygh), mtl::Arg::B(b.yg), mtl::Arg::V(ga)},
                   G_HV, nT, 128);
             gemm(b.ygh, b.Wout, b.bo, nT, N, G_ZV);
-            ++gi;
+            if (lpl) lp_group(ds, *lpl, lpl->gO, 1, lx_yg, nT, {{4, &b.bo, 0, (size_t) N}});
         } else {
             dq(T(bl + "attn_q.weight"), b.Wq);
             dq(T(bl + "attn_k.weight"), b.Wk);
@@ -381,6 +393,8 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
             gemm(b.mixh, b.Wv, b.vcur, nT, G_KV, N);
             gemm(b.mixh, b.Wiq, b.iqr, nT, G_IQR, N);
             gemm(b.mixh, b.Wik, b.ikr, nT, G_ID, N);
+            if (lpl) lp_group(ds, *lpl, lpl->gA, 0, lx_mixed, nT, {{5, &b.qfull, 0, (size_t) G_QFULL}, {6, &b.kcur, 0, (size_t) G_KV},
+                                                                  {7, &b.vcur, 0, (size_t) G_KV}});
             QsaArgs a{(uint32_t) pos0, 0, (uint32_t) max_cells_, (uint32_t) nT, eps_};
             D(P_(b.lqsa, "qsa_prep", qsa_c(), qsa_k()),
               {mtl::Arg::B(b.qfull), mtl::Arg::B(b.kcur), mtl::Arg::B(b.vcur), mtl::Arg::B(b.iqr), mtl::Arg::B(b.ikr),
@@ -415,14 +429,14 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
                   PC_QCHUNKS, G_QKV, 256, nT);
             }
             static const bool mergeh = [] { const char* e = std::getenv("STRATA_PROMPT_MERGEH"); return !(e && std::string(e) == "0"); }();
-            if (mergeh) {   // the merge writes the fp16 operand directly (bitwise the same halves)
+            if (mergeh && !lpl) {   // (a LoRA on attn_output reads the f32 rows: the unmerged path)   // the merge writes the fp16 operand directly (bitwise the same halves)
                 D(P_(b.lqsa, "qsa_merge_h"), {mtl::Arg::B(b.part), mtl::Arg::B(b.qfull), mtl::Arg::B(b.xqh), mtl::Arg::V(a)}, G_QH, nT, 256);
             } else {
                 D(P_(b.lqsa, "qsa_merge"), {mtl::Arg::B(b.part), mtl::Arg::B(b.qfull), mtl::Arg::B(b.XQ), mtl::Arg::V(a)}, G_QH, nT, 256);
                 act16(b.XQ, b.xqh, (size_t) nT * G_QOUT);
             }
             gemm(b.xqh, b.Wout, b.bo, nT, N, G_QOUT);
-            ++qi;
+            if (lpl) lp_group(ds, *lpl, lpl->gO, 1, lx_xq, nT, {{8, &b.bo, 0, (size_t) N}});
         }
         // ---- MoE
         hc_read(bl + "hc_ffn", true);
@@ -433,6 +447,12 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
         dq(T(bl + "ffn_up_shexp.weight"), b.Wshu);
         dq(T(bl + "ffn_down_shexp.weight"), b.Wshd);
         gemm(b.mixh, b.Wr, b.logits, nT, nexp_, N);
+        if (lpl) {
+            gemm(b.mixh, b.Wshg, b.gsh, nT, NFF, N);
+            gemm(b.mixh, b.Wshu, b.ush, nT, NFF, N);
+            lp_group(ds, *lpl, lpl->gF, 2, lx_mixed, nT, {{9, &b.logits, 0, (size_t) nexp_}, {10, &b.gsh, 0, (size_t) NFF},
+                                                          {11, &b.ush, 0, (size_t) NFF}});
+        }
         const uint32_t nt = (uint32_t) nT;
         D(P_(b.lib, "route_topk"), {mtl::Arg::B(b.logits), mtl::Arg::B(b.ids), mtl::Arg::B(b.wts), mtl::Arg::V(nt), mtl::Arg::V((uint32_t) nexp_)}, (nT + 7) / 8, 1, 256);
         const int nent = nT * TOPK, nblk = (nent + 1023) / 1024;
@@ -497,16 +517,19 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
         const uint32_t ca[4] = {(uint32_t) nT, N, TOPK, 0};
         D(P_(b.lib, "mm_combine"), {mtl::Arg::B(b.YE), mtl::Arg::B(b.pos), mtl::Arg::B(b.sw), mtl::Arg::B(b.yr), mtl::Arg::V(ca)},
           (nT * N + 255) / 256, 1, 256);
-        gemm(b.mixh, b.Wshg, b.gsh, nT, NFF, N);
-        gemm(b.mixh, b.Wshu, b.ush, nT, NFF, N);
+        if (!lpl) {
+            gemm(b.mixh, b.Wshg, b.gsh, nT, NFF, N);
+            gemm(b.mixh, b.Wshu, b.ush, nT, NFF, N);
+        }
         const uint32_t nh = (uint32_t) nT * NFF;
         D(P_(b.lib, "swiglu_h"), {mtl::Arg::B(b.gsh), mtl::Arg::B(b.ush), mtl::Arg::B(b.hh), mtl::Arg::V(nh)}, (nh + 255) / 256, 1, 256);
         gemm(b.hh, b.Wshd, b.ys, nT, N, NFF);
+        if (lpl) lp_group(ds, *lpl, lpl->gD, 3, lx_hh, nT, {{12, &b.ys, 0, (size_t) N}}, true);
         gemm(b.mixh, b.Wsg, b.sgv, nT, 1, N);
         const uint32_t oa[2] = {(uint32_t) nT, N};
         D(P_(b.lib, "moe_out"), {mtl::Arg::B(b.yr), mtl::Arg::B(b.ys), mtl::Arg::B(b.sgv), mtl::Arg::B(b.bo), mtl::Arg::V(oa)},
           (nT * N + 255) / 256, 1, 256);
-        if (taps_on_ && tap_slot_[l] >= 0) tap_dispatch(ds, l, b.R, b.bo, b.inj[cur_inj], tap_pro_buf(b.C + MAXT), nT);   // DFlash2
+        if (taps_on_ && tap_slot_[l] >= 0 && lp_pass_ == 0) tap_dispatch(ds, l, b.R, b.bo, b.inj[cur_inj], tap_pro_buf(b.C + MAXT), nT);   // DFlash2
         if (l == 0 && ple_on_) {
             // layer 0's FFN write applied to R, then the PLE block (as the window: msl/ple.metal over nT rows)
             GrArgs a{N, HC, LR, (uint32_t) nT, 1u, eps_};
@@ -531,6 +554,36 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
               {mtl::Arg::B(pleHist_), mtl::Arg::B(b.normW), kw_arg(), mtl::Arg::B(b.gated),
                mtl::Arg::B(b.R), mtl::Arg::V(pa2)}, HC * N / 256, nT, 256);
         }
+    };
+    // the looped adapter (loop.inc's lp_layers, over C rows): the anchor at the core's start, core pass 0, the workspace
+    // entry, the extra pass with a mixer before every step, then the coda from the materialized rows
+    auto pc_mat = [&]() {
+        GrArgs a{N, HC, LR, (uint32_t) nT, 1u, eps_};
+        D(P_(b.lib, "gr_norm"), {mtl::Arg::B(b.R), mtl::Arg::B(b.bo), mtl::Arg::B(b.inj[cur_inj]),
+                                mtl::Arg::B(W_, T("blk.0.hc_attn_norm.weight").offset), mtl::Arg::B(b.xn), mtl::Arg::V(a)}, HC, nT, 256);
+    };
+    for (int l = 0; l < G_NL; ++l) {
+        if (lp_on_ && l == lp_cs_) {
+            pc_mat();
+            lp_copy(ds, b.R, lp_anchor_, nT);
+            lp_noapply_ = true;
+        }
+        if (lp_on_ && l == lp_ce_) {
+            pc_mat();
+            lp_copy(ds, b.R, lp_mprev_, nT);
+            lp_entry(ds, nT, b.R);
+            lp_pass_ = 1;
+            for (int i = 0; i < lp_ce_ - lp_cs_; ++i) {
+                if (i > 0) pc_mat();
+                lp_mix(ds, i, nT, b.R);
+                lp_noapply_ = true;
+                pc_layer(lp_cs_ + i);
+            }
+            lp_pass_ = 0;
+            pc_mat();
+            lp_noapply_ = true;
+        }
+        pc_layer(l);
     }
     // every row's final residual (the last write applied): the drafter's prompt rows
     {
