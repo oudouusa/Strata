@@ -740,7 +740,7 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
     if (stream_) {
         // the model does not fit: the dense weights are read into memory below, the experts stream from the SSD
         st_ = std::make_unique<ExpertStream>();
-        if (!st_->open(f_, err)) return false;
+        if (!st_->open(f_, G_NL, err)) return false;
     } else {
         // a Gyro file holds the PLE table (54 GB of the 92) in the same GGUF: the host code reads it with direct I/O,
         // no kernel touches it, so it is neither wrapped nor read ahead (it would take its 54 GB of file pages and
