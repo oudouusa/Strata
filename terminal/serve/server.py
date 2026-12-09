@@ -360,6 +360,26 @@ from serve import ready as ready_file  # noqa: E402
 from serve import owner_guard  # noqa: E402
 from serve import launch_identity  # noqa: E402
 from serve import logit_bias as bias_api  # noqa: E402
+
+
+_DEFAULT_BIAS = []
+
+
+def default_logit_bias():
+    """12/04 (local): the standing logit_bias from STRATA_DEFAULT_LOGIT_BIAS (a JSON object of token id -> bias), read once."""
+    if not _DEFAULT_BIAS:
+        path = os.environ.get("STRATA_DEFAULT_LOGIT_BIAS", "").strip()
+        bias = None
+        if path:
+            with open(os.path.expanduser(path), encoding="utf-8") as f:
+                bias = json.load(f)
+            if not isinstance(bias, dict) or not bias:
+                raise ValueError("STRATA_DEFAULT_LOGIT_BIAS: expected a non-empty JSON object")
+            bias_api.normalize(bias)
+            print(f"strata serve: default logit_bias: {len(bias)} tokens from {path} (a request's own logit_bias replaces it; {{}} turns it off)",
+                  file=sys.stderr, flush=True)
+        _DEFAULT_BIAS.append(bias)
+    return _DEFAULT_BIAS[0]
 from serve import lifeline  # noqa: E402
 from serve.structured import StructuredOutputError, prepare_format, validated_json, extract_json  # noqa: E402
 from serve import responses as responses_api  # noqa: E402
@@ -1680,6 +1700,10 @@ class StrataEngine:
             if ids:
                 # only these ids are printed; the engine's comma-separated list, renormalised below
                 keys += " allowed=" + ",".join(str(i) for i in ids)
+        # 12/02 local: the looped adapter's passes for this request (an engine without the adapter skips the key)
+        lp = sampling.get("strata_loop")
+        if isinstance(lp, bool):
+            keys += f" loop={int(lp)}"
         return keys + StrataEngine.projection_key(sampling) + bias_api.engine_key(sampling.get("logit_bias"))
 
     @staticmethod
@@ -5623,6 +5647,12 @@ class Service:
         """The request with the shared thinking level and max tokens filled in where it has none of its own."""
         s = self.shared
         effort = self.effort_default()
+        bias = default_logit_bias()
+        if bias is not None and "logit_bias" not in req:
+            # 12/04 (local): STRATA_DEFAULT_LOGIT_BIAS=<JSON> fills in a standing bias for requests that send none
+            # ("logit_bias": {} opts out).  The same object every time, so serve/logit_bias.py normalizes it once.
+            req = dict(req)
+            req["logit_bias"] = bias
         if not s and not effort:
             return req
         req = dict(req)
@@ -6244,7 +6274,10 @@ class Service:
             if isinstance(req, dict):
                 req["strata_effort"] = word      # (the default budget of this level: reasoning_budget)
             return ids, level > 0.0 and not force, max_new
-        return ids, thinking_enabled(kwargs), max_new
+        think = thinking_enabled(kwargs)
+        if isinstance(req, dict):
+            req["strata_loop"] = think   # 12/02 local: the looped adapter's extra pass only when thinking (engine key loop=0|1)
+        return ids, think, max_new
 
     PREFIX_END = "\u0001strata-prefix-end\u0001"          # marks where a message's shared part ends in the rendered prompt
 
@@ -6539,6 +6572,16 @@ class Service:
         recovery_count, reasoning_text, repeat_coverage = 0, "", 0.0
         looped, next_loop_check = False, LOOP_CHECK_EVERY       # #728: reasoning that repeats whole passages
         raw_ids = []                                    # every generated id (STRATA_DEBUG: dump raw model text)
+        # 12/06 local: `strata_answer_temperature` (a thinking request only): once the model writes </think>, the answer is sampled
+        # at this temperature - a new pass from the live session, as the budget's wrap-up continues.  Absent: as before.
+        _at = sampling.get("strata_answer_temperature") if isinstance(sampling, dict) else None
+        answer_temp = float(_at) if (thinking and isinstance(_at, (int, float)) and not isinstance(_at, bool) and _at >= 0) else None
+        think_end_id, retemp = None, False
+        if answer_temp is not None:
+            _te = self.tok.encode(THINK_END, parse_special=True)
+            think_end_id = _te[0] if len(_te) == 1 else None
+            if think_end_id is None:
+                answer_temp = None
         admission_rejected = False                      # #3040: the engine's batch slots refused it before it read anything
         emb, self.embeddings.path = getattr(self.embeddings, "path", None), None   # this run's to delete now
         img_keys, self.embeddings.keys = getattr(self.embeddings, "keys", None), None
@@ -6750,6 +6793,9 @@ class Service:
                                 if stops is not None and stops.hit is not None:
                                     finish = "stop"         # gen.close() below STOPs the engine, as for a stop token
                                     break
+                                if answer_temp is not None and t == think_end_id:
+                                    retemp = True           # 12/06 local: the thinking is closed: the answer from a new pass at answer_temp
+                                    break
                                 if (self.reasoning_loop_recovery and not recovery_count and parser.state == "reasoning"
                                         and n >= next_loop_check and not parser.buf and not parser.pending
                                         and not detok.pending()):
@@ -6827,6 +6873,12 @@ class Service:
                                   "reads its prompt from the start", flush=True)
                             finish = "length"
                             break
+                        if retemp and not cancel.is_set() and n < max_new and not repeated and not looped:
+                            retemp, answer_temp = False, None       # 12/06 local (strata_answer_temperature)
+                            sampling = {**(sampling or {}), "temperature": float(_at)}
+                            print(f"[strata] the thinking ended at {n} tokens: the answer at temperature {float(_at)} (strata_answer_temperature)", flush=True)
+                            prompt = prompt + seg
+                            continue
                         if recover_prompt is not None and not cancel.is_set() and n < max_new:
                             recovery_count += 1
                             # Only the two settings that keep the same words coming are raised (temperature to at
@@ -6985,6 +7037,9 @@ class Service:
                             extra = self.tok.encode(short + (force or ""), parse_special=True)   # (Inkling: a bare <|end_message|> when room is short)
                         if max_new - n - len(extra) < 1:
                             break                       # no room left to answer: "length", as without a budget
+                        if wrap and answer_temp is not None:   # 12/06 local: the wrap-up closes the thinking: the answer at answer_temp
+                            sampling = {**(sampling or {}), "temperature": float(_at)}
+                            answer_temp = None
                         if wrap:
                             print(f"[strata] thinking budget reached ({reached} tokens): wrapping up the thinking"
                                   + (" (a thinking turn the model opened again: the answer is opened too)" if opener else ""),
